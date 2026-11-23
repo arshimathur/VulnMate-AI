@@ -1,6 +1,8 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.routes.ai import router as ai_router
+from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
 from app.core.config import get_settings
 
@@ -14,3 +16,5 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 app.include_router(health_router, prefix=settings.api_prefix)
+app.include_router(chat_router, prefix=settings.api_prefix)
+app.include_router(ai_router, prefix=settings.api_prefix)

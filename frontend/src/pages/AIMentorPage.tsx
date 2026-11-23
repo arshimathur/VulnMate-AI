@@ -1,0 +1,89 @@
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { Bot, MessageSquare, Plus, Send, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
+import { ChatMessage, ChatSession, Mode, createSession, deleteSession, getAIStatus, getSession, listSessions, sendMessage } from '../services/api'
+
+export function AIMentorPage() {
+  const [sessions, setSessions] = useState<ChatSession[]>([])
+  const [selected, setSelected] = useState<ChatSession | null>(null)
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [mode, setMode] = useState<Mode>('beginner')
+  const [draft, setDraft] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [error, setError] = useState('')
+  const [providerLabel, setProviderLabel] = useState('Simulated mock provider')
+  const endRef = useRef<HTMLDivElement>(null)
+
+  const refreshSessions = useCallback(async () => setSessions(await listSessions()), [])
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    Promise.all([listSessions(), getAIStatus()]).then(([items, status]) => {
+      if (!active) return
+      setSessions(items)
+      setProviderLabel(`${status.provider} · ${status.model} · ${status.simulated ? 'simulated' : 'live'}`)
+    }).catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : 'Could not load AI Mentor.') })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [])
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages, sending])
+
+  async function openSession(session: ChatSession) {
+    setSelected(session); setMode(session.mode); setError(''); setLoading(true)
+    try { const detail = await getSession(session.id); setSelected(detail); setMessages(detail.messages ?? []) }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not load conversation.') }
+    finally { setLoading(false) }
+  }
+  function startNew() { setSelected(null); setMessages([]); setDraft(''); setError('') }
+  function switchMode(nextMode: Mode) {
+    if (mode === nextMode) return
+    startNew()
+    setMode(nextMode)
+  }
+
+  async function removeSession(event: React.MouseEvent, session: ChatSession) {
+    event.stopPropagation(); setError('')
+    try {
+      await deleteSession(session.id)
+      setSessions((current) => current.filter((item) => item.id !== session.id))
+      if (selected?.id === session.id) startNew()
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not delete conversation.') }
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    const content = draft.trim()
+    if (!content || sending) return
+    setSending(true); setError('')
+    try {
+      let session = selected
+      if (!session) { session = await createSession(mode); setSelected(session) }
+      const updated = await sendMessage(session.id, content)
+      setSelected(updated); setMode(updated.mode); setMessages(updated.messages ?? []); setDraft('')
+      await refreshSessions()
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not send message.') }
+    finally { setSending(false) }
+  }
+
+  return <div className="mentor-layout">
+    <aside className="conversation-rail"><div className="conversation-title"><div><span className="eyebrow">AI SECURITY MENTOR</span><h2>Conversations</h2></div><button className="mentor-new-button" aria-label="New conversation" onClick={startNew}><Plus size={17} /></button></div>
+      <button className="new-conversation" onClick={startNew}><Plus size={15} /> New conversation</button>
+      <div className="conversation-list">{sessions.map((session) => <div key={session.id} className={`conversation-item ${selected?.id === session.id ? 'selected' : ''}`}><button className="conversation-open" onClick={() => void openSession(session)}><MessageSquare size={15} /><span>{session.title}</span></button><button className="conversation-delete" onClick={(event) => void removeSession(event, session)} aria-label={`Delete ${session.title}`}><Trash2 size={13} /></button></div>)}{sessions.length === 0 && <p className="conversation-empty">Your saved conversations will appear here.</p>}</div>
+      <div className="mock-rail-note"><span className="mock-indicator"><Bot size={14} /></span><div><b>Mock provider</b><small>Simulated responses only</small></div></div>
+    </aside>
+    <section className="mentor-chat"><header className="mentor-chat-header"><div className="mentor-heading-icon"><Bot size={18} /></div><div><h2>AI Security Mentor</h2><p>Ask questions and learn at your pace.</p></div><span className="simulated-badge"><span /> SIMULATED MOCK</span></header>
+      <div className="mentor-mode-row"><span>Learning mode</span><div className="mode-control"><button className={mode === 'beginner' ? 'active' : ''} onClick={() => switchMode('beginner')} disabled={loading || sending}>Beginner</button><button className={mode === 'expert' ? 'active' : ''} onClick={() => switchMode('expert')} disabled={loading || sending}>Expert</button></div><span className="provider-label"><Sparkles size={13} /> {providerLabel}</span></div>
+      <div className="chat-scroll">{messages.length === 0 && !loading ? <div className="mentor-welcome"><div className="welcome-bot"><Bot size={27} /></div><span className="eyebrow">A SAFE SPACE TO LEARN</span><h3>What would you like to understand?</h3><p>Explore security concepts with a mentor that adapts to your experience.</p><div className="suggestion-grid"><button onClick={() => setDraft('What is the principle of least privilege?')}>What is least privilege?</button><button onClick={() => setDraft('How does input validation help prevent security issues?')}>Explain input validation</button></div></div> : <div className="message-stack">{messages.map((message) => <MessageBubble key={message.id} message={message} />)}{sending && <div className="chat-message assistant"><div className="message-avatar"><Bot size={15} /></div><div className="message-body"><b>VulnMate Mentor</b><div className="typing-indicator">Thinking<span>·</span><span>·</span><span>·</span></div></div></div>}<div ref={endRef} /></div>}
+        {loading && <div className="chat-loading">Loading conversation…</div>}
+      </div>
+      {error && <div role="alert" className="mentor-error">{error}</div>}
+      <form className="composer" onSubmit={(event) => void submit(event)}><textarea aria-label="Message the AI Mentor" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Ask a security question…" maxLength={8000} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void submit(event as unknown as FormEvent) } }} /><div className="composer-footer"><span>{draft.length}/8000 · Shift + Enter for a new line</span><button type="submit" disabled={!draft.trim() || sending} aria-label="Send message"><Send size={16} /></button></div></form>
+      <div className="mentor-disclaimer"><ShieldCheck size={13} /> Simulated educational responses only. Verify guidance before applying it to systems you are authorized to test.</div>
+    </section>
+  </div>
+}
+
+function MessageBubble({ message }: { message: ChatMessage }) {
+  const assistant = message.role === 'assistant'
+  return <div className={`chat-message ${assistant ? 'assistant' : 'user'}`}><div className="message-avatar">{assistant ? <Bot size={15} /> : 'JD'}</div><div className="message-body"><div className="message-author">{assistant ? 'VulnMate Mentor' : 'You'} {assistant && <span>SIMULATED</span>}</div><div className="message-content">{message.content}</div></div></div>
+}

@@ -4,6 +4,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.db.base import Base
+from app.models import ChatMessage, ChatSession  # noqa: F401 - registers model metadata
 from app.db import session  # noqa: F401 - registers model metadata and shared DB path
 
 config = context.config
