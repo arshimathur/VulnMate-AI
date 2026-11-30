@@ -15,6 +15,7 @@ class SessionCreate(BaseModel):
 class MessageCreate(BaseModel):
     role: Literal["user"] = "user"
     content: str = Field(min_length=1, max_length=8000)
+    external_data_confirmed: bool = False
 
 
 class MessageResponse(BaseModel):

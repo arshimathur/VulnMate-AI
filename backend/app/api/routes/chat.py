@@ -52,10 +52,13 @@ def delete_session(session_id: UUID, db: Session = Depends(get_db)) -> Response:
 @router.post("/{session_id}/messages", response_model=SessionResponse)
 async def create_message(session_id: UUID, payload: MessageCreate, db: Session = Depends(get_db)) -> ChatSession:
     try:
-        session = await add_user_message(db, session_id, payload.content)
+        session = await add_user_message(
+            db, session_id, payload.content, external_data_confirmed=payload.external_data_confirmed
+        )
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Conversation not found") from exc
     except ProviderError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+        raise HTTPException(status_code=exc.status_code, detail=exc.public_message, headers=headers) from exc
     session.messages.sort(key=lambda message: (message.created_at, message.id))
     return session

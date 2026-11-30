@@ -3,9 +3,11 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.ai.base import ConversationMessage, ProviderError
+from app.ai.base import ConversationMessage, ProviderDataPolicyError, ProviderError
+from app.ai.privacy import contains_credential
 from app.ai.factory import get_ai_provider
 from app.ai.prompts import get_system_prompt
+from app.core.config import get_settings
 from app.models.chat import ChatMessage, ChatSession, utc_now
 
 
@@ -13,21 +15,33 @@ class SessionNotFoundError(Exception):
     pass
 
 
-async def add_user_message(db: Session, session_id: UUID, content: str) -> ChatSession:
+async def add_user_message(
+    db: Session, session_id: UUID, content: str, *, external_data_confirmed: bool = False
+) -> ChatSession:
     conversation = db.scalar(select(ChatSession).where(ChatSession.id == session_id))
     if conversation is None:
         raise SessionNotFoundError
 
-    provider = get_ai_provider()
     prior_messages = db.scalars(
         select(ChatMessage)
         .where(ChatMessage.session_id == session_id)
         .order_by(ChatMessage.created_at, ChatMessage.id)
     ).all()
+    max_history = get_settings().ai_max_history_messages
     history = [ConversationMessage(role=message.role, content=message.content)
-               for message in prior_messages]
+               for message in prior_messages[-max_history:] if max_history]
     history.append(ConversationMessage(role="user", content=content))
     try:
+        provider = get_ai_provider()
+        if not provider.metadata.simulated:
+            if not external_data_confirmed:
+                raise ProviderDataPolicyError(
+                    "Confirm that this message and included conversation history contain no API keys, private credentials, or confidential client data before using an external AI provider."
+                )
+            if any(contains_credential(message.content) for message in history):
+                raise ProviderDataPolicyError(
+                    "Potential credentials were detected. Remove them before sending this conversation to an external AI provider."
+                )
         answer = await provider.generate(
             system_prompt=get_system_prompt(conversation.mode), messages=history, mode=conversation.mode
         )

@@ -28,6 +28,6 @@ export function createSession(mode: Mode): Promise<ChatSession> {
 }
 export function getSession(id: string): Promise<ChatSession> { return request(`/chat/sessions/${id}`) }
 export function deleteSession(id: string): Promise<void> { return request(`/chat/sessions/${id}`, { method: 'DELETE' }) }
-export function sendMessage(id: string, content: string): Promise<ChatSession> {
-  return request(`/chat/sessions/${id}/messages`, { method: 'POST', body: JSON.stringify({ content }) })
+export function sendMessage(id: string, content: string, externalDataConfirmed = false): Promise<ChatSession> {
+  return request(`/chat/sessions/${id}/messages`, { method: 'POST', body: JSON.stringify({ content, external_data_confirmed: externalDataConfirmed }) })
 }

@@ -12,6 +12,8 @@ export function AIMentorPage() {
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
   const [providerLabel, setProviderLabel] = useState('Simulated mock provider')
+  const [externalProvider, setExternalProvider] = useState(false)
+  const [externalDataConfirmed, setExternalDataConfirmed] = useState(false)
   const endRef = useRef<HTMLDivElement>(null)
 
   const refreshSessions = useCallback(async () => setSessions(await listSessions()), [])
@@ -21,7 +23,8 @@ export function AIMentorPage() {
     Promise.all([listSessions(), getAIStatus()]).then(([items, status]) => {
       if (!active) return
       setSessions(items)
-      setProviderLabel(`${status.provider} · ${status.model} · ${status.simulated ? 'simulated' : 'live'}`)
+      setProviderLabel(status.ready ? `${status.provider} · ${status.model} · ${status.simulated ? 'simulated' : 'live'}` : `${status.provider} · not configured`)
+      setExternalProvider(status.ready && !status.simulated)
     }).catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : 'Could not load AI Mentor.') })
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
@@ -29,12 +32,12 @@ export function AIMentorPage() {
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages, sending])
 
   async function openSession(session: ChatSession) {
-    setSelected(session); setMode(session.mode); setError(''); setLoading(true)
+    setSelected(session); setMode(session.mode); setExternalDataConfirmed(false); setError(''); setLoading(true)
     try { const detail = await getSession(session.id); setSelected(detail); setMessages(detail.messages ?? []) }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not load conversation.') }
     finally { setLoading(false) }
   }
-  function startNew() { setSelected(null); setMessages([]); setDraft(''); setError('') }
+  function startNew() { setSelected(null); setMessages([]); setDraft(''); setExternalDataConfirmed(false); setError('') }
   function switchMode(nextMode: Mode) {
     if (mode === nextMode) return
     startNew()
@@ -54,12 +57,13 @@ export function AIMentorPage() {
     event.preventDefault()
     const content = draft.trim()
     if (!content || sending) return
+    if (externalProvider && !externalDataConfirmed) { setError('Confirm that this prompt and conversation history contain no credentials or confidential client data before sending it to an external AI provider.'); return }
     setSending(true); setError('')
     try {
       let session = selected
       if (!session) { session = await createSession(mode); setSelected(session) }
-      const updated = await sendMessage(session.id, content)
-      setSelected(updated); setMode(updated.mode); setMessages(updated.messages ?? []); setDraft('')
+      const updated = await sendMessage(session.id, content, externalDataConfirmed)
+      setSelected(updated); setMode(updated.mode); setMessages(updated.messages ?? []); setDraft(''); setExternalDataConfirmed(false)
       await refreshSessions()
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not send message.') }
     finally { setSending(false) }
@@ -77,7 +81,8 @@ export function AIMentorPage() {
         {loading && <div className="chat-loading">Loading conversation…</div>}
       </div>
       {error && <div role="alert" className="mentor-error">{error}</div>}
-      <form className="composer" onSubmit={(event) => void submit(event)}><textarea aria-label="Message the AI Mentor" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Ask a security question…" maxLength={8000} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void submit(event as unknown as FormEvent) } }} /><div className="composer-footer"><span>{draft.length}/8000 · Shift + Enter for a new line</span><button type="submit" disabled={!draft.trim() || sending} aria-label="Send message"><Send size={16} /></button></div></form>
+      {externalProvider && <label className="external-data-confirm"><input type="checkbox" checked={externalDataConfirmed} onChange={(event) => setExternalDataConfirmed(event.target.checked)} />I confirm this message and included conversation history contain no API keys, private credentials, or confidential client data. I will use only public, synthetic, or sanitized content.</label>}
+      <form className="composer" onSubmit={(event) => void submit(event)}><textarea aria-label="Message the AI Mentor" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Ask a security question…" maxLength={8000} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void submit(event as unknown as FormEvent) } }} /><div className="composer-footer"><span>{draft.length}/8000 · Shift + Enter for a new line</span><button type="submit" disabled={!draft.trim() || sending || (externalProvider && !externalDataConfirmed)} aria-label="Send message"><Send size={16} /></button></div></form>
       <div className="mentor-disclaimer"><ShieldCheck size={13} /> Simulated educational responses only. Verify guidance before applying it to systems you are authorized to test.</div>
     </section>
   </div>
