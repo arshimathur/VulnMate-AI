@@ -2,7 +2,9 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.ai.privacy import contains_credential
 
 Mode = Literal["beginner", "expert"]
 
@@ -10,6 +12,13 @@ Mode = Literal["beginner", "expert"]
 class SessionCreate(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     mode: Mode = "beginner"
+
+    @field_validator("title")
+    @classmethod
+    def reject_credential_title(cls, value: str | None) -> str | None:
+        if value is not None and contains_credential(value):
+            raise ValueError("Conversation title is invalid.")
+        return value
 
 
 class MessageCreate(BaseModel):

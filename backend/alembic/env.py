@@ -4,7 +4,29 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.db.base import Base
-from app.models import ChatMessage, ChatSession  # noqa: F401 - registers model metadata
+from app.models import (  # noqa: F401 - registers model metadata
+    Asset,
+    AssetScope,
+    AuthorizationEvidence,
+    AuditEvent,
+    AuthSession,
+    ChatMessage,
+    ChatSession,
+    LoginAttempt,
+    LearningProgress,
+    LearningActivity,
+    QuizAttempt,
+    LabAttempt,
+    Achievement,
+    LearningProgressImport,
+    User,
+    Workspace,
+    WorkspaceMembership,
+    ScopeRule,
+    Assessment,
+    Finding,
+    FindingEvent,
+)
 from app.db import session  # noqa: F401 - registers model metadata and shared DB path
 
 config = context.config

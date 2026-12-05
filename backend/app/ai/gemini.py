@@ -1,6 +1,8 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
+from uuid import uuid4
 
 from google import genai
 from google.genai import types
@@ -15,6 +17,30 @@ from app.ai.base import (
     call_with_retry,
     normalize_provider_exception,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _upstream_http_status(exc: BaseException) -> int | None:
+    """Find only a numeric HTTP status in an SDK exception/cause chain."""
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        response = getattr(current, "response", None)
+        values = () if isinstance(current, ProviderError) else (
+            getattr(current, "status_code", None),
+            getattr(current, "code", None),
+            getattr(response, "status_code", None),
+            getattr(response, "status", None),
+        )
+        for value in values:
+            if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+                return value
+            if isinstance(value, str) and value.isdecimal() and 100 <= int(value) <= 599:
+                return int(value)
+        current = current.__cause__ or current.__context__
+    return None
 
 
 class GeminiProvider(AIProvider):
@@ -39,6 +65,24 @@ class GeminiProvider(AIProvider):
     @property
     def metadata(self) -> ModelMetadata:
         return ModelMetadata(provider="gemini", model=self._model, simulated=False)
+
+    def _log_failure(self, exc: Exception, request_id: str) -> ProviderError:
+        normalized = normalize_provider_exception("Gemini", exc)
+        upstream_status = _upstream_http_status(exc)
+        category = normalized.error_code
+        logger.warning(
+            "AI provider request failed provider=%s model_id=%s upstream_http_status=%s "
+            "normalized_error_category=%s request_id=%s",
+            "gemini", self._model, upstream_status, category, request_id,
+            extra={
+                "provider_name": "gemini",
+                "provider_model_id": self._model,
+                "upstream_http_status": upstream_status,
+                "normalized_error_category": category,
+                "request_id": request_id,
+            },
+        )
+        return normalized
 
     @staticmethod
     def _contents(messages: list[ConversationMessage]) -> list[dict[str, Any]]:
@@ -66,15 +110,20 @@ class GeminiProvider(AIProvider):
         return answer.strip()
 
     async def generate(self, *, system_prompt: str, messages: list[ConversationMessage], mode: str) -> str:
+        request_id = str(uuid4())
         try:
             return await call_with_retry(
                 lambda: self._generate_once(system_prompt=system_prompt, messages=messages),
                 timeout_seconds=self._timeout, max_retries=self._max_retries,
             )
         except Exception as exc:
-            raise normalize_provider_exception("Gemini", exc) from exc
+            normalized = self._log_failure(exc, request_id)
+            if normalized is exc:
+                raise
+            raise normalized from exc
 
     async def _stream_response(self, *, system_prompt: str, messages: list[ConversationMessage]) -> AsyncIterator[str]:
+        request_id = str(uuid4())
         try:
             async with asyncio.timeout(self._timeout):
                 stream = await self._client.aio.models.generate_content_stream(
@@ -87,7 +136,10 @@ class GeminiProvider(AIProvider):
                     if text:
                         yield text
         except Exception as exc:
-            raise normalize_provider_exception("Gemini", exc) from exc
+            normalized = self._log_failure(exc, request_id)
+            if normalized is exc:
+                raise
+            raise normalized from exc
 
     def stream(self, *, system_prompt: str, messages: list[ConversationMessage], mode: str) -> AsyncIterator[str]:
         return self._stream_response(system_prompt=system_prompt, messages=messages)

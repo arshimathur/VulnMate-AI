@@ -1,0 +1,177 @@
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import func, select
+
+from app.db.session import get_db
+from app.main import app
+from app.models import Assessment, Asset, AuditEvent, Finding, FindingEvent, User, Workspace, WorkspaceMembership
+from app.services import assessments as assessment_service
+
+
+def _db():
+    return next(app.dependency_overrides[get_db]())
+
+
+def _authorized_asset_and_scope(client, value="assessment.example"):
+    asset_response = client.post("/api/assets", json={"asset_type": "domain", "value": value})
+    assert asset_response.status_code == 201
+    asset = asset_response.json()
+    expiry = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
+    scope = client.post("/api/scopes", json={"asset_id": asset["id"], "expires_at": expiry})
+    assert scope.status_code == 201
+    scope_id = scope.json()["id"]
+    assert client.post(f"/api/scopes/{scope_id}/rules", json={"rule_type": "domain", "effect": "include", "value": value}).status_code == 200
+    evidence = client.post(f"/api/scopes/{scope_id}/evidence", json={"evidence_type": "contract_reference", "reference_code": "SYNTHETIC-TEST-REF", "expires_at": expiry})
+    assert evidence.status_code == 201
+    activated = client.post(f"/api/scopes/{scope_id}/activate", json={"acknowledge_private_networks": False})
+    assert activated.status_code == 200
+    return asset, activated.json()
+
+
+def test_assessment_authorization_is_rechecked_and_execution_fails_closed(client, monkeypatch):
+    asset, scope = _authorized_asset_and_scope(client)
+    created = client.post("/api/assessments", json={"asset_id": asset["id"], "scope_id": scope["id"], "assessment_type": "web_baseline"})
+    assert created.status_code == 201
+    assessment_id = created.json()["id"]
+    assert created.json()["status"] == "draft"
+    authorized = client.post(f"/api/assessments/{assessment_id}/authorize", json={"confirm_authorization": True})
+    assert authorized.status_code == 200
+    assert authorized.json()["status"] == "queued"
+
+    def network_must_not_run(*_args, **_kwargs):
+        pytest.fail("Assessment execution must not contact a target in this phase.")
+
+    monkeypatch.setattr("socket.create_connection", network_must_not_run)
+    started = client.post(f"/api/assessments/{assessment_id}/start")
+    assert started.status_code == 503
+    assert "No target request was made" in started.json()["detail"]
+    detail = client.get(f"/api/assessments/{assessment_id}").json()
+    assert detail["status"] == "failed"
+    assert detail["failure_code"] == "scanner_execution_unavailable"
+    assert detail["started_at"] is None
+    assert detail["findings_count"] == 0
+    db = _db()
+    try:
+        assert db.scalar(select(func.count(AuditEvent.id)).where(AuditEvent.event_type == "assessment.execution_blocked")) == 1
+    finally:
+        db.close()
+
+
+def test_assessment_rejects_asset_scope_mismatch_and_cross_workspace_ids(client):
+    asset, scope = _authorized_asset_and_scope(client)
+    other_asset, _ = _authorized_asset_and_scope(client, "other-assessment.example")
+    mismatch = client.post("/api/assessments", json={"asset_id": other_asset["id"], "scope_id": scope["id"], "assessment_type": "web_baseline"})
+    assert mismatch.status_code == 409
+
+    db = _db()
+    try:
+        other_user = User(email=f"other-{uuid4()}@example.invalid", password_hash="test-only")
+        other_workspace = Workspace(name="Other workspace")
+        db.add_all([other_user, other_workspace]); db.flush()
+        db.add(WorkspaceMembership(user_id=other_user.id, workspace_id=other_workspace.id, role="owner"))
+        foreign_asset = Asset(workspace_id=other_workspace.id, asset_type="domain", canonical_value="foreign.example", status="active", created_by_user_id=other_user.id)
+        db.add(foreign_asset); db.commit(); foreign_id = foreign_asset.id
+    finally:
+        db.close()
+    foreign = client.post("/api/assessments", json={"asset_id": str(foreign_id), "scope_id": scope["id"], "assessment_type": "web_baseline"})
+    assert foreign.status_code == 404
+    assert client.post("/api/assessments", json={"asset_id": asset["id"], "scope_id": scope["id"], "assessment_type": "arbitrary_scan"}).status_code == 422
+
+
+def test_assessment_owner_authorization_and_audit_are_atomic(client):
+    asset, scope = _authorized_asset_and_scope(client)
+    created = client.post("/api/assessments", json={"asset_id": asset["id"], "scope_id": scope["id"], "assessment_type": "configuration_review"})
+    assessment_id = created.json()["id"]
+    db = _db()
+    try:
+        membership = db.scalar(select(WorkspaceMembership).where(WorkspaceMembership.role == "owner"))
+        membership.role = "member"; db.commit()
+    finally:
+        db.close()
+    assert client.post(f"/api/assessments/{assessment_id}/authorize", json={"confirm_authorization": True}).status_code == 403
+
+    def fail_audit(*_args, **_kwargs):
+        raise RuntimeError("synthetic audit failure")
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(assessment_service, "record_audit_event", fail_audit)
+    try:
+        db = _db()
+        try:
+            user = db.scalar(select(User)); ws = db.scalar(select(Workspace))
+            from app.services.authorization import WorkspaceAccess
+            access = WorkspaceAccess(user=user, workspace=ws, membership=db.scalar(select(WorkspaceMembership)))
+            with pytest.raises(RuntimeError):
+                assessment_service.create_assessment(db, access, asset_id=asset["id"], scope_id=scope["id"], assessment_type="web_baseline")
+            assert db.scalar(select(func.count(Assessment.id))) == 1
+        finally:
+            db.close()
+    finally:
+        monkeypatch.undo()
+
+
+def test_finding_crud_history_filter_and_fixed_is_not_verified(client):
+    asset, _ = _authorized_asset_and_scope(client)
+    created = client.post("/api/findings", json={"asset_id": asset["id"], "title": "Missing security header", "description": "A synthetic review reports that a recommended response header was not observed.", "evidence": "Synthetic header observation", "severity": "medium", "cwe_id": "CWE-693", "remediation": "Set the header at the application boundary."})
+    assert created.status_code == 201, created.text
+    finding = created.json(); finding_id = finding["id"]
+    assert finding["evidence_source"] == "user_reported"
+    assert finding["cvss_verified"] is False and finding["cvss_score"] is None
+    assert len(finding["events"]) == 1
+    listed = client.get("/api/findings?severity=medium&search=security%20header")
+    assert listed.status_code == 200 and listed.json()["total"] == 1
+    assert listed.json()["counts"]["medium"] == 1
+    updated = client.patch(f"/api/findings/{finding_id}", json={"status": "fixed", "remediation_notes": "Change staged for review."})
+    assert updated.status_code == 200
+    assert updated.json()["status"] == "fixed" and updated.json()["fix_verified"] is False
+    requested = client.post(f"/api/findings/{finding_id}/request-verification")
+    assert requested.status_code == 200
+    assert requested.json()["fix_verified"] is False
+    assert requested.json()["events"][-1]["event_type"] == "fix_verification_requested"
+    assert client.post(f"/api/findings/{uuid4()}/request-verification").status_code == 404
+    assert client.post(f"/api/findings/{finding_id}/analysis", json={"mode": "expert", "external_data_confirmed": False}).status_code == 200
+
+
+def test_finding_rejects_credentials_and_cross_workspace_access(client):
+    asset, _ = _authorized_asset_and_scope(client)
+    response = client.post("/api/findings", json={"asset_id": asset["id"], "title": "Credentials", "description": "api_key=synthetic-secret-value-1234"})
+    assert response.status_code == 422
+    assert "synthetic-secret" not in response.text
+
+    db = _db()
+    try:
+        owner = db.scalar(select(User)); foreign_workspace = Workspace(name="Finding isolation")
+        db.add(foreign_workspace); db.flush()
+        foreign_asset = Asset(workspace_id=foreign_workspace.id, asset_type="domain", canonical_value="isolated.example", status="active", created_by_user_id=owner.id)
+        db.add(foreign_asset); db.flush()
+        foreign_finding = Finding(workspace_id=foreign_workspace.id, asset_id=foreign_asset.id, created_by_user_id=owner.id, title="Isolated report", description="Synthetic foreign workspace record", severity="low", evidence_source="user_reported")
+        db.add(foreign_finding); db.commit(); foreign_id = foreign_finding.id
+    finally:
+        db.close()
+    assert client.get(f"/api/findings/{foreign_id}").status_code == 404
+
+
+def test_finding_analysis_sends_only_advisory_content_with_fake_provider(client, monkeypatch):
+    asset, _ = _authorized_asset_and_scope(client)
+    response = client.post("/api/findings", json={"asset_id": asset["id"], "title": "Synthetic issue", "description": "A reported control requires review."})
+    finding_id = response.json()["id"]
+
+    class FakeProvider:
+        metadata = type("Metadata", (), {"provider": "mock", "model": "simulated-test", "simulated": True})()
+        async def generate(self, **kwargs):
+            assert "untrusted" in kwargs["system_prompt"].lower()
+            return "Simulated advisory: validate the control and verify the fix in an authorized environment."
+
+    monkeypatch.setattr(assessment_service, "get_ai_provider", lambda: FakeProvider())
+    analyzed = client.post(f"/api/findings/{finding_id}/analysis", json={"mode": "beginner"})
+    assert analyzed.status_code == 200
+    assert analyzed.json()["advisory"] is True and analyzed.json()["simulated"] is True
+    assert "Simulated advisory" in analyzed.json()["analysis"]
+
+
+def test_unauthenticated_assessment_and_findings_are_protected(client):
+    client.cookies.clear(); client.headers.pop("X-Workspace-ID", None)
+    assert client.get("/api/assessments").status_code == 401
+    assert client.get("/api/findings").status_code == 401

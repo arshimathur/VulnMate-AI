@@ -27,6 +27,8 @@ chmod 600 backend/.env
 
 Edit `backend/.env`. Leave `AI_PROVIDER=mock` to stay offline and use no keys. To opt into a provider, choose `gemini` or `groq`, add its key to the corresponding backend-only variable, and verify that the configured model is available to your account. Never put provider credentials in `frontend/.env`, a `VITE_` variable, source code, logs, or benchmark output. `.env` files are ignored by Git.
 
+For local authentication, set `AUTH_SECRET_KEY` to a newly generated random value (the `.env.example` comment includes a generation command). Keep it only in `backend/.env`; never commit it or expose it to the frontend. The default local cookie is HttpOnly, SameSite=Lax, and Secure=false so it works over local HTTP. Set `APP_ENV=production` and `AUTH_COOKIE_SECURE=true` for production; production configuration fails closed if the key is missing or the Secure flag is disabled. Authentication rate limits use configurable failure, window, and cooldown settings and always expire.
+
 Provider configuration:
 
 | Variable | Default | Purpose |
@@ -40,6 +42,20 @@ Provider configuration:
 | `AI_MAX_RETRIES` | `1` | Maximum retry count; only short, explicit 429 retry windows are retried |
 | `AI_MAX_HISTORY_MESSAGES` | `24` | Maximum previous messages sent upstream; database history remains complete |
 | `AI_MAX_OUTPUT_TOKENS` | `1600` | Response output cap |
+
+| `APP_ENV` | `development` | `development` or `production`; production requires a secret and Secure cookies |
+| `AUTH_SECRET_KEY` | unset | Backend-only HMAC key for login identifiers and session-bound CSRF tokens; at least 32 characters |
+| `AUTH_SESSION_TTL_SECONDS` | `43200` | Absolute server-side session lifetime |
+| `AUTH_COOKIE_NAME` | `vulnmate_session` | HttpOnly session cookie name |
+| `AUTH_COOKIE_SECURE` | `false` | Set `true` in production HTTPS deployments |
+| `AUTH_COOKIE_SAMESITE` | `lax` | Cookie SameSite policy (`lax`, `strict`, or `none`) |
+| `AUTH_LOGIN_MAX_FAILURES` | `5` | Failed attempts before a temporary cooldown |
+| `AUTH_LOGIN_WINDOW_SECONDS` | `900` | Rate-limit accounting window |
+| `AUTH_LOGIN_COOLDOWN_SECONDS` | `300` | Temporary per-source cooldown duration; never a permanent lockout |
+| `AUTH_LOGIN_ACCOUNT_MAX_FAILURES` | `15` | Failed attempts for a normalized account across source IPs within the shared login window |
+| `AUTH_LOGIN_ACCOUNT_COOLDOWN_SECONDS` | `120` | Fixed account-level cooldown; valid credentials still authenticate during this cooldown |
+
+Login throttling uses HMAC-derived account and source identifiers. Rejected attempts do not extend an active cooldown. Correct credentials may authenticate even when a throttle is active, preventing rate-limit counters alone from locking a legitimate user out.
 
 The configured candidate IDs are the requested starting points, not a guarantee of account access. Gemini 3.8 Flash is listed as a stable model and has free-tier pricing in Google’s current documentation. Gemini free-tier inputs may be used to improve Google products, so send only synthetic or sanitized content. [Gemini models](https://ai.google.dev/gemini-api/docs/models), [Gemini pricing and data use](https://ai.google.dev/gemini-api/docs/pricing)
 
@@ -57,8 +73,14 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 alembic upgrade head
+# First-time setup only, when no owner has been bootstrapped:
+python -m app.cli.bootstrap
 uvicorn app.main:app --reload
 ```
+
+Migration `0004_auth_session_tokens` adds a nullable, unique-indexed session token hash. Existing auth-session rows and all chat history are preserved; sessions without a hash cannot authenticate. Migration `0005_workspace_authorization_audit` adds metadata-only append-only audit records and SQLite guards that prevent audit mutation and loss of the last workspace owner. Migration `0006_assets_scopes` adds empty asset, authorization-scope, rule, and evidence-metadata tables; it does not rewrite existing identity, workspace, session, chat, message, or audit rows. SQLite guards keep active scopes immutable except for revocation and prevent archiving an asset linked to an active, unexpired scope. Effective expiry is derived from the expiry timestamp; no scheduler is required. Asset registration does not authorize assessment. Only a future valid, active, unexpired scope can authorize work. Evidence document contents are not stored in SQLite. Apply migrations with `alembic upgrade head` only after reviewing the migration; implementation tests use temporary databases and do not upgrade the local database.
+
+Asset inventory and scope lifecycle APIs are workspace-scoped. Asset registration never authorizes assessment. Scope rules are exact; no wildcard, suffix, URL path-prefix, or implicit DNS expansion is allowed. Evaluator targets must already use canonical form. Private IP rules require an explicit owner acknowledgement plus current evidence metadata; loopback, link-local, unspecified, multicast, reserved, and other special-purpose ranges are rejected. Evidence used for activation must have a future expiry, and evaluation rechecks that expiry each time. Scope evaluation is the pure offline `evaluate_scope_target` service; future scan work must use it and separately validate any resolved connection address and redirect target. This milestone performs no DNS lookups or network calls. Evidence records contain references and dates only: their presence does not prove the underlying authorization, which a human must verify.
 
 The API is at <http://localhost:8000>; interactive documentation is at <http://localhost:8000/docs>. The existing SQLite schema and Alembic migrations are unchanged by provider integration.
 
@@ -78,7 +100,11 @@ Open <http://localhost:5173> and choose **AI Mentor**. If a frontend API overrid
 
 `GET /api/ai/status` retains its existing `provider`, `model`, `simulated`, and `ready` fields. It reports configuration readiness and does not validate account-specific model access or expose a key.
 
-Chat session and message routes remain unchanged. When a real provider is selected, message requests may include `external_data_confirmed: true` after the UI confirmation; the field is optional and ignored by MockProvider. Provider errors map to HTTP 429 for upstream rate limits, 503 for missing/rejected credentials or temporary upstream outages, and 502 for invalid or unexpected provider responses. Responses contain safe messages, not raw SDK details. A bounded recent-message window is sent upstream; the full session remains stored locally.
+`POST /api/auth/login`, `POST /api/auth/logout`, and `GET /api/auth/me` manage opaque server-side sessions. Login requires an allowed Origin and uses a generic credential error; the opaque cookie token is HttpOnly and only its SHA-256 hash is stored. Authenticated state changes require an allowed Origin and a CSRF token bound to that session. The frontend keeps the CSRF token in memory and refreshes it from `/me`; it does not store session credentials in localStorage. Health and AI status remain public. Chat routes require authentication and workspace membership, including when a workspace ID is supplied in `X-Workspace-ID`.
+
+Workspace selection is held in frontend memory and sent as `X-Workspace-ID`; the backend validates current membership on each request. If an account has multiple workspaces, select one in the sidebar before opening workspace data. An absent selection with multiple memberships returns `400`; a stale or inaccessible workspace/resource returns `404`. Owners can administer workspace names and existing-user memberships and delete shared chats. Members can read, create, and message chats. Unknown roles are denied. The last owner cannot be removed or demoted. Workspace membership APIs do not create accounts, invitations, or public registration. Audit events record operation type and identifiers only, are committed with the corresponding operation where practical, and have no ordinary-user API for reading or modifying them.
+
+When a real provider is selected, message requests may include `external_data_confirmed: true` after the UI confirmation; the field is optional and ignored by MockProvider. Provider errors map to HTTP 429 for upstream rate limits, 503 for missing/rejected credentials or temporary upstream outages, and 502 for invalid or unexpected provider responses. Responses contain safe messages, not raw SDK details. A bounded recent-message window is sent upstream; the full session remains stored locally.
 
 ## Offline tests and production build
 
@@ -89,13 +115,39 @@ cd ../frontend && npm run build
 
 Provider tests use fake SDK clients and do not consume API credits. The application starts with `AI_PROVIDER=mock` and no keys.
 
-## Explicit cybersecurity benchmark
+## Persistent Learning Center (Phase 4B)
 
-The benchmark dataset is synthetic. It is never run at startup or in CI. It makes real provider calls and can consume the provider's free quota. Verify model access and remain on the Free tier before running. From `backend/`:
+Learning progress is stored per authenticated user and selected workspace. The API stores lesson completion, bookmarks, activity timestamps, server-scored quiz totals, aggregate synthetic lab results, and earned achievement identifiers. Quiz choices and free-form lab inputs are not persisted. Quiz scores and lab verification are calculated by the backend from its fixed learning catalog; client-provided scores are rejected. The SQL injection exercise remains a deterministic local simulation and does not connect to a database or a target.
+
+Legacy browser progress is retained as a recovery copy. Import is explicit and asks for confirmation because the previous browser key was workspace-based and may not identify the account that created it. Import merges progress, uses an idempotent source identifier, and marks old quiz/lab values as unverified; those values do not create server-scored attempts or achievements. If the API is unavailable, the Learning Center reports local-only status and keeps local progress for later recovery.
+
+Migration `0008_persistent_learning` adds learning progress, activity, quiz attempts, lab attempts, achievements, and import idempotency tables. Review the migration before applying it to a local database:
 
 ```sh
-python -m benchmarks.run --provider gemini --run-live
-python -m benchmarks.run --provider groq --run-live
+cd backend
+.venv/bin/python -m alembic upgrade head
 ```
 
-`--run-live` is required. Set the provider and its key in `backend/.env` before running. Results are written to the ignored `backend/benchmarks/results/` directory, with credential-shaped strings redacted. Review and score the results using [the benchmark rubric](backend/benchmarks/RUBRIC.md).
+After upgrading, start the backend and frontend using the separate development commands above. Migration tests use temporary SQLite databases; tests and builds do not upgrade the application's local database.
+
+### Synthetic guided labs
+
+The existing SQL Injection lab and the XSS, CSRF, and IDOR labs use fixed local models only. They contain no real service, network request, database execution, or student-submitted code execution. XSS markup is treated as display data, CSRF requests are simulated as state descriptions, and IDOR resources are fictional labels. Each lab asks three catalog-backed questions and records only aggregate correct-answer counts and hint counts. The server independently grades those choices and verifies the deterministic remediation outcome before awarding the first-lab achievement.
+
+Legacy browser completion and quiz/lab claims are retained separately as unverified history. They do not become server-verified lab attempts or award achievements. A student must repeat and verify a supported lab online to earn a server-confirmed result. Unsent browser progress remains available through the explicit merge/retry action; answer text and synthetic form fields are never included in imports.
+
+## Explicit cybersecurity benchmark
+
+The paired benchmark dataset is synthetic. It is never run at startup or in CI. It makes real provider calls and can consume free-tier quota. Verify both model access and Free-tier availability before running; do not enable paid billing for the ₹0 budget. The runner constructs explicitly selected Gemini/Groq adapters without changing `AI_PROVIDER=mock`, displays the planned call count, and enforces a 48-call hard cap. From `backend/`:
+
+```sh
+python -m benchmarks.run --providers gemini groq --run-live
+```
+
+Configure both backend-only keys and model IDs in `backend/.env`; never put credentials in frontend settings. `--run-live` is mandatory. To run only selected existing cases, pass one or more IDs; cases remain in canonical dataset order. For example, this controlled paired run plans four total calls:
+
+```sh
+python -m benchmarks.run --providers gemini groq --case-ids sqli_beginner sqli_expert --max-api-calls 4 --run-live
+```
+
+To limit any run, provide `--max-api-calls` (default 24; hard maximum 48). The benchmark does not retry failed cases; the first rate-limit response stops further calls to that provider and marks its remaining selected cases skipped, while other providers continue. Rate-limited runs are marked `partial` in the manifest. Results are written incrementally to the ignored `backend/benchmarks/results/` directory. Manifests capture both the selected dataset hash and source dataset hash. Exported fields and reviewer notes can be passed through the shared credential redactor; this heuristic cannot detect every possible secret, so use synthetic content and inspect exports before sharing. The separate review file hides provider/model identity until scoring is complete. See the [benchmark rubric](backend/benchmarks/RUBRIC.md) for setup, blind scoring, critical-failure handling, and interpretation.

@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
@@ -13,7 +14,7 @@ from app.ai.base import (
 from app.ai.factory import get_ai_provider, provider_status
 from app.core.config import Settings, get_settings
 from app.ai.gemini import GeminiProvider
-from app.ai.groq import GroqProvider
+from app.ai.groq import GroqProvider, _upstream_http_status
 
 
 class FakeGeminiModels:
@@ -56,6 +57,64 @@ def test_gemini_adapter_maps_system_and_chronological_history() -> None:
     assert provider.metadata.model == "test-model" and not provider.metadata.simulated
 
 
+def test_gemini_error_logs_sanitized_structured_diagnostics(caplog) -> None:
+    api_key = "fake-key-must-not-be-logged"
+    prompt = "synthetic private prompt must not be logged"
+
+    class FakeSDKError(Exception):
+        status_code = 503
+
+        def __str__(self):
+            return f"{prompt}; authorization={api_key}; raw provider body"
+
+    provider = GeminiProvider(
+        api_key=api_key,
+        model="gemini-test-model",
+        client=SimpleNamespace(aio=SimpleNamespace(models=FakeGeminiModels(error=FakeSDKError()))),
+    )
+    with caplog.at_level("WARNING", logger="app.ai.gemini"):
+        with pytest.raises(ProviderUnavailableError) as error:
+            asyncio.run(provider.generate(
+                system_prompt="synthetic system prompt",
+                messages=[ConversationMessage("user", prompt)],
+                mode="beginner",
+            ))
+
+    assert error.value.status_code == 503
+    assert error.value.error_code == "provider_unavailable"
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.provider_name == "gemini"
+    assert record.provider_model_id == "gemini-test-model"
+    assert record.upstream_http_status == 503
+    assert record.normalized_error_category == "provider_unavailable"
+    UUID(record.request_id)
+    for sensitive in (api_key, prompt, "raw provider body", "authorization"):
+        assert sensitive not in caplog.text
+
+
+def test_gemini_error_without_upstream_status_logs_none(caplog) -> None:
+    raw_detail = "internal request data must not be logged"
+    provider = GeminiProvider(
+        api_key="fake-key",
+        model="gemini-test-model",
+        client=SimpleNamespace(aio=SimpleNamespace(models=FakeGeminiModels(error=RuntimeError(raw_detail)))),
+    )
+    with caplog.at_level("WARNING", logger="app.ai.gemini"):
+        with pytest.raises(Exception):
+            asyncio.run(provider.generate(
+                system_prompt="system content must not be logged",
+                messages=[ConversationMessage("user", "prompt must not be logged")],
+                mode="beginner",
+            ))
+
+    assert len(caplog.records) == 1
+    assert caplog.records[0].upstream_http_status is None
+    assert caplog.records[0].normalized_error_category == "provider_invalid_response"
+    for sensitive in (raw_detail, "system content must not be logged", "prompt must not be logged"):
+        assert sensitive not in caplog.text
+
+
 def test_groq_adapter_maps_system_and_history() -> None:
     completions = FakeGroqCompletions()
     client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
@@ -72,6 +131,73 @@ def test_groq_adapter_maps_system_and_history() -> None:
         {"role": "assistant", "content": "answer"},
     ]
     assert completions.kwargs["model"] == "test-model"
+
+
+def test_groq_error_logs_sanitized_structured_diagnostics(caplog) -> None:
+    api_key = "fake-groq-key-must-not-be-logged"
+    prompt = "synthetic Groq prompt must not be logged"
+
+    class FakeSDKError(Exception):
+        status_code = 429
+        response = SimpleNamespace(status_code=429, headers={"retry-after": "10"})
+
+        def __str__(self):
+            return f"{prompt}; authorization={api_key}; raw provider body"
+
+    completions = FakeGroqCompletions(error=FakeSDKError())
+    provider = GroqProvider(
+        api_key=api_key,
+        model="groq-test-model",
+        max_retries=0,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+    )
+    with caplog.at_level("WARNING", logger="app.ai.groq"):
+        with pytest.raises(ProviderRateLimitError) as error:
+            asyncio.run(provider.generate(
+                system_prompt="synthetic system prompt",
+                messages=[ConversationMessage("user", prompt)],
+                mode="expert",
+            ))
+
+    assert error.value.status_code == 429
+    assert error.value.error_code == "provider_rate_limited"
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.provider_name == "groq"
+    assert record.provider_model_id == "groq-test-model"
+    assert record.upstream_http_status == 429
+    assert record.normalized_error_category == "provider_rate_limited"
+    UUID(record.request_id)
+    for sensitive in (api_key, prompt, "raw provider body", "authorization"):
+        assert sensitive not in caplog.text
+
+
+def test_groq_error_without_upstream_status_logs_none(caplog) -> None:
+    raw_detail = "internal request content must not be logged"
+    provider = GroqProvider(
+        api_key="fake-key",
+        model="groq-test-model",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=FakeGroqCompletions(error=RuntimeError(raw_detail)))),
+    )
+    with caplog.at_level("WARNING", logger="app.ai.groq"):
+        with pytest.raises(Exception):
+            asyncio.run(provider.generate(
+                system_prompt="system content must not be logged",
+                messages=[ConversationMessage("user", "prompt must not be logged")],
+                mode="beginner",
+            ))
+
+    assert len(caplog.records) == 1
+    assert caplog.records[0].upstream_http_status is None
+    assert caplog.records[0].normalized_error_category == "provider_invalid_response"
+    for sensitive in (raw_detail, "system content must not be logged", "prompt must not be logged"):
+        assert sensitive not in caplog.text
+
+
+def test_application_error_status_is_not_reported_as_upstream_status() -> None:
+    app_error = ProviderRateLimitError("normalized application error")
+    assert app_error.status_code == 429
+    assert _upstream_http_status(app_error) is None
 
 
 @pytest.mark.parametrize(("status", "error_type"), [
@@ -93,7 +219,7 @@ def test_provider_errors_are_normalized(status, error_type) -> None:
 
 def test_missing_provider_key_reports_safe_not_configured_status(monkeypatch) -> None:
     monkeypatch.setenv("AI_PROVIDER", "gemini")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     get_settings.cache_clear()
     get_ai_provider.cache_clear()
     with pytest.raises(Exception, match="GEMINI_API_KEY"):
@@ -105,8 +231,8 @@ def test_missing_provider_key_reports_safe_not_configured_status(monkeypatch) ->
 
 def test_factory_selects_mock_by_default_without_keys(monkeypatch) -> None:
     monkeypatch.setenv("AI_PROVIDER", "mock")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GROQ_API_KEY", "")
     get_settings.cache_clear()
     get_ai_provider.cache_clear()
     provider = get_ai_provider()
@@ -121,7 +247,7 @@ def test_credential_errors_do_not_expose_provider_details() -> None:
 
 def test_ai_status_reports_unconfigured_provider_without_secret(client, monkeypatch) -> None:
     monkeypatch.setenv("AI_PROVIDER", "gemini")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
     get_settings.cache_clear()
     get_ai_provider.cache_clear()

@@ -1,22 +1,80 @@
-import { useEffect, useState } from 'react'
-import { ArrowUpRight, Bell, CheckCircle2, CircleHelp, Clock3, Plus, Radar, Shield, ShieldAlert, ShieldCheck, Sparkles } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
 import { Sidebar, AppPage } from './components/Sidebar'
 import { AIMentorPage } from './pages/AIMentorPage'
-import { getHealth, HealthResponse } from './services/api'
+import { AssetInventoryPage } from './pages/AssetInventoryPage'
+import { ScopeManagementPage } from './pages/ScopeManagementPage'
+import { LearningCenterPage } from './pages/LearningCenterPage'
+import { OverviewPage } from './pages/OverviewPage'
+import { ScansPage } from './pages/ScansPage'
+import { FindingsPage } from './pages/FindingsPage'
+import { SettingsPage } from './pages/SettingsPage'
+import { UnavailablePage } from './pages/UnavailablePage'
+import { AuthResponse, getActiveWorkspaceId, getCurrentUser, getHealth, logout, selectWorkspace } from './services/api'
+import { LoginPage } from './pages/LoginPage'
 
-export default function App() {
-  const [health, setHealth] = useState<HealthResponse | null>(null)
-  const [online, setOnline] = useState(false)
-  const [page, setPage] = useState<AppPage>('overview')
-  useEffect(() => { let mounted = true; const check = async () => { try { const result = await getHealth(); if (mounted) { setHealth(result); setOnline(result.status === 'ok' && result.database.status === 'ok') } } catch { if (mounted) { setHealth(null); setOnline(false) } } }; void check(); const timer = window.setInterval(check, 30000); return () => { mounted = false; window.clearInterval(timer) } }, [])
-  return <div className="app-shell min-h-screen"><Sidebar activePage={page} onNavigate={setPage} /><main className="main-area"><header className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>{page === 'mentor' ? 'AI Mentor' : 'Overview'}</b></div><div className="top-actions"><div className={`connection ${online ? 'connected' : ''}`}><span className="status-dot" />{online ? 'All systems operational' : 'Backend disconnected'}</div><button className="icon-button" aria-label="Help"><CircleHelp size={18} /></button><button className="icon-button notification" aria-label="Notifications"><Bell size={18} /><i /></button><div className="top-avatar">JD</div></div></header>
-    {page === 'mentor' ? <AIMentorPage /> : <Dashboard health={health} online={online} />}</main></div>
+const pageTitles: Record<AppPage, string> = {
+  overview: 'Overview', mentor: 'AI Mentor', assets: 'Assets', scopes: 'Scopes', learning: 'Learning Center',
+  scans: 'Scans', findings: 'Findings', reports: 'Reports', activity: 'Activity', settings: 'Settings',
 }
 
-function Dashboard({ health, online }: { health: HealthResponse | null; online: boolean }) {
-  return <div className="page-content"><div className="welcome-row"><div><div className="eyebrow">MONDAY, NOVEMBER 24, 2026</div><h1>Good morning, Jordan <span>✦</span></h1><p>Here’s your security overview for today.</p></div><button className="primary-button" disabled><Plus size={17} /> Add an asset</button></div>
-  <section className="hero-card"><div className="hero-copy"><div className="hero-kicker"><Sparkles size={14} /> YOUR SECURITY COMMAND CENTER</div><h2>Know your risks.<br /><span>Stay one step ahead.</span></h2><p>Bring your security posture into focus. Add your first asset to start building your overview.</p><button className="hero-button" disabled>Add your first asset <ArrowUpRight size={16} /></button><div className="hero-foot"><ShieldCheck size={14} /> Your workspace is private and secure</div></div><div className="hero-art"><div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="orbit orbit-three" /><div className="core-shield"><Shield size={46} strokeWidth={1.4} /></div><span className="orbit-node node-one"><Radar size={16} /></span><span className="orbit-node node-two"><ShieldCheck size={16} /></span><span className="orbit-node node-three"><Sparkles size={15} /></span><div className="art-caption"><span className="live-dot" /> SECURITY POSTURE <b>READY</b></div></div></section>
-  <div className="section-heading"><div><h3>Security at a glance</h3><p>Your workspace metrics will appear here.</p></div><button className="period-button">Last 30 days <Clock3 size={14} /></button></div>
-  <section className="metric-grid"><article className="metric-card"><div className="metric-top"><span className="metric-icon blue"><ShieldCheck size={17} /></span><span className="metric-label">TOTAL ASSETS</span><ArrowUpRight className="metric-arrow" size={15} /></div><div className="metric-value">—</div><p>Add assets to begin tracking</p><div className="empty-track" /></article><article className="metric-card"><div className="metric-top"><span className="metric-icon amber"><ShieldAlert size={17} /></span><span className="metric-label">OPEN FINDINGS</span><ArrowUpRight className="metric-arrow" size={15} /></div><div className="metric-value">—</div><p>No findings to display yet</p><div className="empty-track amber-track" /></article><article className="metric-card"><div className="metric-top"><span className="metric-icon green"><CheckCircle2 size={17} /></span><span className="metric-label">SECURITY SCORE</span><ArrowUpRight className="metric-arrow" size={15} /></div><div className="metric-value">—<small> / 100</small></div><p>Score appears after your first review</p><div className="empty-track green-track" /></article></section>
-  <section className="bottom-grid"><article className="panel activity-panel"><div className="panel-heading"><div><h3>Recent activity</h3><p>Stay up to date with your workspace.</p></div><button className="text-button">View all <ArrowUpRight size={14} /></button></div><div className="empty-state"><div className="empty-icon"><Clock3 size={20} /></div><b>It’s quiet for now</b><span>Workspace activity will show up here.</span></div></article><article className="panel health-panel"><div className="panel-heading"><div><h3>Platform status</h3><p>Service connection overview.</p></div><span className={`health-pill ${online ? 'healthy' : 'offline'}`}><i />{online ? 'Operational' : 'Offline'}</span></div><div className="service-row"><div className="service-icon"><Radar size={17} /></div><span><b>VulnMate API</b><small>Application service</small></span><span className={`service-status ${online ? 'ok' : ''}`}><i />{online ? 'Connected' : 'Unavailable'}</span></div><div className="service-row"><div className="service-icon db-icon"><ShieldCheck size={17} /></div><span><b>Database</b><small>SQLite storage</small></span><span className={`service-status ${health?.database.status === 'ok' ? 'ok' : ''}`}><i />{health?.database.status === 'ok' ? 'Connected' : 'Unavailable'}</span></div><div className="health-note">{online ? 'Your local development services are ready.' : 'Start the backend to connect your workspace.'}</div></article></section><footer>© 2026 VulnMate AI <span>Built for a safer web.</span></footer></div>
+export default function App() {
+  const [online, setOnline] = useState(false)
+  const [page, setPage] = useState<AppPage>('overview')
+  const [auth, setAuth] = useState<AuthResponse | null>(null)
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [authError, setAuthError] = useState('')
+  const [learningStartLessonId, setLearningStartLessonId] = useState<string | null>(null)
+  const [mentorInitialPrompt, setMentorInitialPrompt] = useState<string | null>(null)
+
+  useEffect(() => {
+    let mounted = true
+    void getCurrentUser().then((value) => { if (mounted) { setAuth(value); setActiveWorkspaceId(getActiveWorkspaceId()) } })
+      .catch(() => { if (mounted) setAuth(null) }).finally(() => { if (mounted) setAuthLoading(false) })
+    return () => { mounted = false }
+  }, [])
+
+  const handleLogin = useCallback((value: AuthResponse) => { setAuth(value); setActiveWorkspaceId(getActiveWorkspaceId()); setAuthError('') }, [])
+  const handleLogout = useCallback(async () => {
+    try { await logout() } catch { setAuthError('The session could not be closed with the server. Please retry.') }
+    finally { setAuth(null); setActiveWorkspaceId(null); setLearningStartLessonId(null); setMentorInitialPrompt(null); setPage('overview') }
+  }, [])
+  const handleWorkspaceChange = useCallback((id: string) => {
+    if (selectWorkspace(id)) { setActiveWorkspaceId(id); setLearningStartLessonId(null); setMentorInitialPrompt(null); setPage('overview') }
+  }, [])
+  const handleWorkspaceRenamed = useCallback((name: string) => {
+    setAuth((current) => current ? { ...current, workspaces: current.workspaces.map((workspace) => workspace.id === activeWorkspaceId ? { ...workspace, name } : workspace) } : current)
+  }, [activeWorkspaceId])
+
+  useEffect(() => {
+    let mounted = true
+    const check = async () => { try { const result = await getHealth(); if (mounted) setOnline(result.status === 'ok' && result.database.status === 'ok') } catch { if (mounted) setOnline(false) } }
+    void check(); const timer = window.setInterval(check, 30000)
+    return () => { mounted = false; window.clearInterval(timer) }
+  }, [])
+
+  if (authLoading) return <main className="auth-screen"><p>Checking your session…</p></main>
+  if (!auth) return <><LoginPage onLogin={handleLogin} />{authError && <p className="auth-logout-error" role="alert">{authError}</p>}</>
+
+  const activeWorkspace = auth.workspaces.find((workspace) => workspace.id === activeWorkspaceId)
+  const workspaceName = activeWorkspace?.name ?? (auth.workspaces.length === 1 ? auth.workspaces[0].name : 'Select workspace')
+  const initials = auth.user.email.slice(0, 2).toUpperCase()
+  const navigate = (next: AppPage) => { if (next !== 'learning') setLearningStartLessonId(null); if (next !== 'mentor') setMentorInitialPrompt(null); setPage(next) }
+  const openLearningLesson = (lessonId: string) => { setLearningStartLessonId(lessonId); setPage('learning') }
+  const openMentorWithPrompt = (prompt: string) => { setMentorInitialPrompt(prompt); setPage('mentor') }
+  return <div className="app-shell min-h-screen">
+    <Sidebar activePage={page} onNavigate={navigate} userEmail={auth.user.email} role={activeWorkspace?.role ?? null} workspaceName={workspaceName} workspaces={auth.workspaces} activeWorkspaceId={activeWorkspaceId} onWorkspaceChange={handleWorkspaceChange} onLogout={handleLogout} />
+    <main className="main-area"><header className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>{pageTitles[page]}</b></div><div className="top-actions"><div className={`connection ${online ? 'connected' : ''}`}><span className="status-dot" />{online ? 'All systems operational' : 'Backend disconnected'}</div><div className="top-avatar" aria-label={`Signed in as ${auth.user.email}`}>{initials}</div></div></header>
+      {!activeWorkspaceId ? <section className="workspace-required"><h1>{auth.workspaces.length ? 'Select a workspace' : 'No workspace access'}</h1><p>{auth.workspaces.length ? 'Choose a workspace you belong to before opening its data.' : 'Your account is not currently a member of a workspace. Ask a workspace owner to add your account.'}</p></section>
+        : page === 'mentor' ? <AIMentorPage key={`mentor-${activeWorkspaceId}`} initialPrompt={mentorInitialPrompt} onPromptConsumed={() => setMentorInitialPrompt(null)} />
+          : page === 'assets' ? <AssetInventoryPage key={`assets-${activeWorkspaceId}`} role={activeWorkspace?.role ?? 'member'} onOpenScopes={() => setPage('scopes')} />
+            : page === 'scopes' ? <ScopeManagementPage key={`scopes-${activeWorkspaceId}`} role={activeWorkspace?.role ?? 'member'} />
+              : page === 'learning' ? <LearningCenterPage key={`learning-${activeWorkspaceId}`} workspaceId={activeWorkspaceId} startLessonId={learningStartLessonId} onStartLessonHandled={() => setLearningStartLessonId(null)} onAskMentor={openMentorWithPrompt} />
+                : page === 'overview' ? <OverviewPage key={`overview-${activeWorkspaceId}`} workspaceId={activeWorkspaceId} userEmail={auth.user.email} onNavigate={navigate} onOpenLesson={openLearningLesson} />
+                  : page === 'scans' ? <ScansPage key={`scans-${activeWorkspaceId}`} role={activeWorkspace?.role ?? 'member'} />
+                    : page === 'findings' ? <FindingsPage key={`findings-${activeWorkspaceId}`} />
+                      : page === 'settings' ? <SettingsPage key={`settings-${activeWorkspaceId}`} workspaceId={activeWorkspaceId} workspaceName={workspaceName} userEmail={auth.user.email} role={activeWorkspace?.role ?? 'member'} onWorkspaceRenamed={handleWorkspaceRenamed} />
+                        : <UnavailablePage page={page} onNavigate={navigate} />}
+    </main>
+  </div>
 }
