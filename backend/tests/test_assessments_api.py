@@ -1,12 +1,12 @@
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
 
 from app.db.session import get_db
 from app.main import app
-from app.models import Assessment, Asset, AuditEvent, Finding, FindingEvent, User, Workspace, WorkspaceMembership
+from app.models import Assessment, Asset, AssetScope, AuditEvent, Finding, FindingEvent, User, Workspace, WorkspaceMembership
 from app.services import assessments as assessment_service
 
 
@@ -72,12 +72,29 @@ def test_assessment_rejects_asset_scope_mismatch_and_cross_workspace_ids(client)
         db.add_all([other_user, other_workspace]); db.flush()
         db.add(WorkspaceMembership(user_id=other_user.id, workspace_id=other_workspace.id, role="owner"))
         foreign_asset = Asset(workspace_id=other_workspace.id, asset_type="domain", canonical_value="foreign.example", status="active", created_by_user_id=other_user.id)
-        db.add(foreign_asset); db.commit(); foreign_id = foreign_asset.id
+        db.add(foreign_asset); db.flush()
+        foreign_scope = AssetScope(workspace_id=other_workspace.id, asset_id=foreign_asset.id, status="draft", created_by_user_id=other_user.id)
+        db.add(foreign_scope); db.flush()
+        foreign_assessment = Assessment(workspace_id=other_workspace.id, asset_id=foreign_asset.id, scope_id=foreign_scope.id, created_by_user_id=other_user.id, assessment_type="web_baseline", target_type="domain", target_value="foreign.example", status="draft")
+        db.add(foreign_assessment); db.commit(); foreign_id = foreign_asset.id; foreign_assessment_id = foreign_assessment.id
     finally:
         db.close()
     foreign = client.post("/api/assessments", json={"asset_id": str(foreign_id), "scope_id": scope["id"], "assessment_type": "web_baseline"})
     assert foreign.status_code == 404
+    assert client.get(f"/api/assessments/{foreign_assessment_id}").status_code == 404
+    assert client.post(f"/api/assessments/{foreign_assessment_id}/authorize", json={"confirm_authorization": True}).status_code == 404
     assert client.post("/api/assessments", json={"asset_id": asset["id"], "scope_id": scope["id"], "assessment_type": "arbitrary_scan"}).status_code == 422
+
+
+def test_assessment_cancellation_and_workspace_history(client):
+    asset, scope = _authorized_asset_and_scope(client)
+    created = client.post("/api/assessments", json={"asset_id": asset["id"], "scope_id": scope["id"], "assessment_type": "tls_observation"})
+    assert created.status_code == 201
+    assessment_id = created.json()["id"]
+    assert client.post(f"/api/assessments/{assessment_id}/cancel").json()["status"] == "cancelled"
+    history = client.get("/api/assessments?status=cancelled")
+    assert history.status_code == 200 and history.json()["total"] == 1
+    assert client.get(f"/api/assessments/{uuid4()}").status_code == 404
 
 
 def test_assessment_owner_authorization_and_audit_are_atomic(client):
@@ -91,6 +108,7 @@ def test_assessment_owner_authorization_and_audit_are_atomic(client):
     finally:
         db.close()
     assert client.post(f"/api/assessments/{assessment_id}/authorize", json={"confirm_authorization": True}).status_code == 403
+    assert client.post(f"/api/assessments/{assessment_id}/cancel").status_code == 403
 
     def fail_audit(*_args, **_kwargs):
         raise RuntimeError("synthetic audit failure")
@@ -104,7 +122,7 @@ def test_assessment_owner_authorization_and_audit_are_atomic(client):
             from app.services.authorization import WorkspaceAccess
             access = WorkspaceAccess(user=user, workspace=ws, membership=db.scalar(select(WorkspaceMembership)))
             with pytest.raises(RuntimeError):
-                assessment_service.create_assessment(db, access, asset_id=asset["id"], scope_id=scope["id"], assessment_type="web_baseline")
+                assessment_service.create_assessment(db, access, asset_id=UUID(asset["id"]), scope_id=UUID(scope["id"]), assessment_type="web_baseline")
             assert db.scalar(select(func.count(Assessment.id))) == 1
         finally:
             db.close()
@@ -139,6 +157,8 @@ def test_finding_rejects_credentials_and_cross_workspace_access(client):
     response = client.post("/api/findings", json={"asset_id": asset["id"], "title": "Credentials", "description": "api_key=synthetic-secret-value-1234"})
     assert response.status_code == 422
     assert "synthetic-secret" not in response.text
+    incomplete_score = client.post("/api/findings", json={"asset_id": asset["id"], "title": "Reported score", "description": "Synthetic score must carry a version.", "cvss_score": 7.1})
+    assert incomplete_score.status_code == 422
 
     db = _db()
     try:
@@ -169,6 +189,31 @@ def test_finding_analysis_sends_only_advisory_content_with_fake_provider(client,
     assert analyzed.status_code == 200
     assert analyzed.json()["advisory"] is True and analyzed.json()["simulated"] is True
     assert "Simulated advisory" in analyzed.json()["analysis"]
+    async def secret_response(self, **kwargs):
+        return "api_key=synthetic-private-value-123456"
+
+    monkeypatch.setattr(FakeProvider, "generate", secret_response)
+    redacted = client.post(f"/api/findings/{finding_id}/analysis", json={"mode": "expert"})
+    assert redacted.status_code == 200
+    assert "synthetic-private-value" not in redacted.text
+
+
+def test_finding_analysis_provider_failure_is_normalized_without_mock_fallback(client, monkeypatch):
+    from app.ai.base import ProviderUnavailableError
+    asset, _ = _authorized_asset_and_scope(client)
+    response = client.post("/api/findings", json={"asset_id": asset["id"], "title": "Synthetic issue", "description": "A reported control requires review."})
+    finding_id = response.json()["id"]
+    called = []
+
+    def configured_provider_failure():
+        called.append(True)
+        raise ProviderUnavailableError("The AI provider is temporarily unavailable. Please try again.")
+
+    monkeypatch.setattr(assessment_service, "get_ai_provider", configured_provider_failure)
+    failed = client.post(f"/api/findings/{finding_id}/analysis", json={"mode": "expert"})
+    assert called and failed.status_code == 503
+    assert failed.json()["detail"]["error_code"] == "provider_unavailable"
+    assert "api_key" not in failed.text.lower()
 
 
 def test_unauthenticated_assessment_and_findings_are_protected(client):

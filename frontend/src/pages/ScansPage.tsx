@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { AlertTriangle, Check, Clock3, Database, Info, Play, Plus, Radar, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { Assessment, AssessmentStatus, AssessmentType, Asset, Scope, cancelAssessment, confirmAssessmentAuthorization, createAssessment, listAssessments, listAssets, listScopes, startAssessment } from '../services/api'
@@ -13,9 +13,6 @@ export function ScansPage({ role = 'member' }: { role?: 'owner' | 'member' }) {
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [reload, setReload] = useState(0)
   const activeAsset = assets.find((item) => item.id === assetId); const activeScope = scopes.find((item) => item.id === scopeId)
   const authorizedScope = activeScope?.effective_status === 'active' && (!activeScope.asset_id || activeScope.asset_id === assetId)
-  const selectedAsset = useMemo(() => selected ? assets.find((item) => item.id === selected.asset_id) : null, [selected, assets])
-  const selectedScope = useMemo(() => selected ? scopes.find((item) => item.id === selected.scope_id) : null, [selected, scopes])
-
   useEffect(() => {
     let cancelled = false
     setLoading(true); setError(''); setSelected(null); setReview(null)

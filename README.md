@@ -130,6 +130,20 @@ cd backend
 
 After upgrading, start the backend and frontend using the separate development commands above. Migration tests use temporary SQLite databases; tests and builds do not upgrade the application's local database.
 
+## Security assessments and findings (Prompt 2)
+
+Migration `0009_assessments_findings` adds workspace-scoped assessment orchestration, finding records, and append-only finding status history. Migration `0010_cwe_verification_provenance` adds an explicit marker showing that submitted CWE references are unverified. Both are additive; apply them with the migration command above after reviewing the migrations. Tests use temporary databases.
+
+Assessment creation requires an active, non-expired scope whose evaluator authorizes the asset's exact canonical target. An owner must review and confirm authorization, and the backend revalidates the scope at the execution boundary. The repository has no isolated scanner worker, DNS/CNAME validation and destination pinning, or redirect validation. Therefore the execution endpoint fails closed before any target request, marks the attempt as blocked/failed with `scanner_execution_unavailable`, and reports that no request was made. The UI does not claim an asset was scanned. Assessment profiles are planning labels, not currently executable checks. No HTTP header, TLS, cookie, port, crawling, or other network check is currently supported.
+
+Findings can be recorded as user-reported observations and tracked through open, confirmed, in-progress, fixed, accepted-risk, and false-positive statuses. User-provided CVSS values remain explicitly unverified. Setting a finding to fixed does not set technical verification; a verification request is recorded for a later authorized assessment. No scanner findings are generated automatically, and reports/PDF export are not implemented in this phase.
+
+Finding AI analysis uses the configured provider abstraction and is labeled advisory. It is optional; findings remain usable when AI is unavailable. Credential detection blocks detected secrets before generation. Real providers require explicit confirmation that the bounded finding context contains no credentials or confidential client data. Provider failures use existing normalized errors; there is no mock fallback. AI output is not persisted as evidence and cannot execute commands or code.
+
+Assessment APIs: `POST/GET /api/assessments`, `GET /api/assessments/{id}`, and `POST /api/assessments/{id}/{authorize|start|cancel}`. Finding APIs: `POST/GET /api/findings`, `GET/PATCH /api/findings/{id}`, `POST /api/findings/{id}/request-verification`, and `POST /api/findings/{id}/analysis`. All are authenticated and workspace-scoped; all mutations require the existing CSRF and Origin validation.
+
+No packages or environment variables were added for this phase. `AI_PROVIDER=mock` remains suitable for offline development. If you request live analysis, configure the provider key only in the backend environment; do not include secrets in finding records.
+
 ### Synthetic guided labs
 
 The existing SQL Injection lab and the XSS, CSRF, and IDOR labs use fixed local models only. They contain no real service, network request, database execution, or student-submitted code execution. XSS markup is treated as display data, CSRF requests are simulated as state descriptions, and IDOR resources are fictional labels. Each lab asks three catalog-backed questions and records only aggregate correct-answer counts and hint counts. The server independently grades those choices and verifies the deterministic remediation outcome before awarding the first-lab achievement.

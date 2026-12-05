@@ -66,7 +66,7 @@ def test_identity_migration_from_empty_database(tmp_path):
         assert columns["workspace_id"]["nullable"] is True
         with engine.connect() as connection:
             assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
-            "0009_assessments_findings"
+            "0010_cwe_verification_provenance"
             )
         auth_columns = {column["name"]: column for column in inspect(engine).get_columns("auth_sessions")}
         assert auth_columns["token_hash"]["nullable"] is True
@@ -120,9 +120,25 @@ def test_learning_migration_preserves_populated_0007_workspace_records(tmp_path)
         assert connection.execute("SELECT id,status FROM asset_scopes").fetchall() == [(scope_id, "draft")]
         assert connection.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM learning_progress").fetchone()[0] == 0
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0009_assessments_findings"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0010_cwe_verification_provenance"
         assert connection.execute("SELECT COUNT(*) FROM assessments").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 0
+
+
+def test_finding_history_triggers_on_actual_migrated_sqlite_schema(tmp_path):
+    database_path = tmp_path / "finding-history.sqlite"
+    _upgrade(database_path, "head")
+    event_id = uuid4().hex
+    timestamp = "2026-12-05T00:00:00+00:00"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "INSERT INTO finding_events (id,finding_id,workspace_id,actor_user_id,event_type,previous_status,new_status,created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (event_id, uuid4().hex, uuid4().hex, uuid4().hex, "created", None, "open", timestamp),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute("UPDATE finding_events SET new_status='fixed' WHERE id=?", (event_id,))
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute("DELETE FROM finding_events WHERE id=?", (event_id,))
 
 
 def test_identity_migration_preserves_populated_0002_chat_data(tmp_path):
@@ -311,7 +327,7 @@ def test_assets_migration_preserves_populated_0005_database(tmp_path):
             for table in before
         }
         assert after == before
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0009_assessments_findings"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0010_cwe_verification_provenance"
         assert connection.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM asset_scopes").fetchone()[0] == 0
 

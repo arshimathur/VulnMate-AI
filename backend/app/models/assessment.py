@@ -71,6 +71,7 @@ class Finding(Base):
     cvss_version: Mapped[str | None] = mapped_column(String(10), nullable=True)
     cvss_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     cwe_id: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    cwe_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     owasp_category: Mapped[str | None] = mapped_column(String(80), nullable=True)
     affected_component: Mapped[str | None] = mapped_column(String(500), nullable=True)
     root_cause: Mapped[str | None] = mapped_column(Text, nullable=True)

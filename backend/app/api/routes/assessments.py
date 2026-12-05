@@ -85,6 +85,8 @@ def cancel_assessment_route(assessment_id: UUID, db: Session = Depends(get_db), 
         raise HTTPException(status_code=404, detail="Assessment not found.") from exc
     except AssessmentConflict as exc:
         raise HTTPException(status_code=409, detail="Assessment cannot be cancelled in its current state.") from exc
+    except WorkspaceRoleDenied as exc:
+        raise HTTPException(status_code=403, detail="Workspace owner permission is required.") from exc
 
 
 @router.post("/findings", response_model=FindingResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_authenticated_csrf)])

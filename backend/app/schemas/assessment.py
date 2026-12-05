@@ -75,6 +75,8 @@ class FindingCreate(BaseModel):
         for value in (self.title, self.description, self.evidence, self.affected_component, self.root_cause, self.impact, self.remediation, self.verification_guidance):
             if value is not None and contains_credential(value):
                 raise ValueError("Finding content is invalid.")
+        if (self.cvss_score is None) != (self.cvss_version is None):
+            raise ValueError("A CVSS score and version must be provided together.")
         return self
 
 
@@ -122,6 +124,7 @@ class FindingResponse(BaseModel):
     cvss_version: str | None
     cvss_verified: bool
     cwe_id: str | None
+    cwe_verified: bool
     owasp_category: str | None
     affected_component: str | None
     root_cause: str | None

@@ -55,7 +55,7 @@ export type Finding = {
   id: string; workspace_id: string; assessment_id: string | null; asset_id: string; created_by_user_id: string
   title: string; description: string; evidence: string | null; evidence_source: string; severity: FindingSeverity
   cvss_score: number | null; cvss_version: string | null; cvss_verified: boolean; cwe_id: string | null
-  owasp_category: string | null; affected_component: string | null; root_cause: string | null; impact: string | null
+  cwe_verified: boolean; owasp_category: string | null; affected_component: string | null; root_cause: string | null; impact: string | null
   remediation: string | null; verification_guidance: string | null; status: FindingStatus; remediation_notes: string | null
   fix_verified: boolean; first_detected_at: string; last_detected_at: string; created_at: string; updated_at: string; events: FindingEvent[]
 }
@@ -123,7 +123,11 @@ async function request<T>(
   }
   if (!response.ok) {
     let detail = `Request failed (${response.status})`
-    try { const body = await response.json() as { detail?: string }; detail = body.detail ?? detail } catch { /* retain status message */ }
+    try {
+      const body = await response.json() as { detail?: string | { message?: string } }
+      if (typeof body.detail === 'string') detail = body.detail
+      else if (body.detail && typeof body.detail.message === 'string') detail = body.detail.message
+    } catch { /* retain status message */ }
     throw new Error(detail)
   }
   if (response.status === 204) return undefined as T
