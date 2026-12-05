@@ -1,5 +1,6 @@
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -43,6 +44,21 @@ class Settings(BaseSettings):
                 raise ValueError("AUTH_SECRET_KEY must be configured with at least 32 characters in production.")
             if not self.auth_cookie_secure:
                 raise ValueError("AUTH_COOKIE_SECURE must be true in production.")
+            origins = self.cors_origin_list
+            if not origins or "*" in origins:
+                raise ValueError("Production CORS origins must be explicit HTTPS origins.")
+            for origin in origins:
+                parsed = urlsplit(origin)
+                if parsed.scheme != "https" or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+                    raise ValueError("Production CORS origins must be explicit HTTPS origins without paths or credentials.")
+                try:
+                    parsed.port
+                except ValueError as exc:
+                    raise ValueError("Production CORS origins must use a valid port.") from exc
+                if not parsed.hostname or any(char.isspace() for char in parsed.netloc):
+                    raise ValueError("Production CORS origins must contain a valid host.")
+                if parsed.hostname.lower() in {"localhost", "127.0.0.1", "::1"}:
+                    raise ValueError("Production CORS origins cannot use localhost.")
         if self.auth_cookie_samesite == "none" and not self.auth_cookie_secure:
             raise ValueError("AUTH_COOKIE_SECURE must be true when AUTH_COOKIE_SAMESITE is none.")
         return self

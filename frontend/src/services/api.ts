@@ -73,6 +73,11 @@ export type LearningLabAttempt = {
 }
 export type LearningActivityRecord = { id: string; event_type: string; lesson_id: string | null; score: number | null; occurred_at: string }
 export type QuizAttemptResult = { id: string; quiz_id: string; topic_id: string; curriculum_version: string; score: number; total_questions: number; correct_answers: number; attempted_at: string }
+export type ReportSummary = { report_id: string; report_type: 'assessment' | 'finding'; title: string; status: string; generated_on_demand: boolean; created_at: string; asset_id: string; asset_label: string; finding_count: number }
+export type ReportIndex = { assessment_reports: ReportSummary[]; finding_reports: ReportSummary[] }
+export type ActivityRecord = { id: string; category: 'assessment' | 'finding' | 'workspace' | 'learning' | 'security'; event_type: string; occurred_at: string; target_type: string | null; target_id: string | null; actor_user_id: string | null; lesson_id: string | null; score: number | null }
+export type ActivityList = { items: ActivityRecord[]; total: number; limit: number; offset: number }
+export type OverviewAnalytics = { assets: Record<string, number>; scopes: Record<string, number>; assessments: Record<string, number>; findings_by_severity: Record<string, number>; findings_by_status: Record<string, number>; remediation: Record<string, number>; learning: Record<string, number | string | null>; recent_activity: ActivityRecord[] }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 const CHAT_MESSAGE_TIMEOUT_MS = 105_000
@@ -134,7 +139,33 @@ async function request<T>(
   return response.json() as Promise<T>
 }
 
+async function download(path: string, filename: string): Promise<void> {
+  const headers = new Headers()
+  if (activeWorkspaceId) headers.set('X-Workspace-ID', activeWorkspaceId)
+  const response = await fetch(`${API_BASE_URL}${path}`, { credentials: 'include', headers, signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS) })
+  if (!response.ok) {
+    let detail = `Request failed (${response.status})`
+    try { const body = await response.json() as { detail?: string }; if (body.detail) detail = body.detail } catch { /* generic response */ }
+    throw new Error(detail)
+  }
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url; link.download = filename; link.click()
+  URL.revokeObjectURL(url)
+}
+
 export function getHealth(): Promise<HealthResponse> { return request('/health') }
+export function getOverviewAnalytics(): Promise<OverviewAnalytics> { return request('/analytics/overview') }
+export function getActivity(filters: { limit?: number; offset?: number; category?: ActivityRecord['category'] | ''; date_from?: string; date_to?: string } = {}): Promise<ActivityList> {
+  return request(`/activity${queryString(filters)}`)
+}
+export function getReports(): Promise<ReportIndex> { return request('/reports') }
+export function getAssessmentReport(id: string): Promise<Record<string, any>> { return request(`/reports/assessments/${encodeURIComponent(id)}`) }
+export function getFindingReport(id: string): Promise<Record<string, any>> { return request(`/reports/findings/${encodeURIComponent(id)}`) }
+export function downloadAssessmentReport(id: string): Promise<void> { return download(`/reports/assessments/${encodeURIComponent(id)}/pdf`, `assessment-${id}.pdf`) }
+export function downloadFindingReport(id: string): Promise<void> { return download(`/reports/findings/${encodeURIComponent(id)}/pdf`, `finding-${id}.pdf`) }
+export function downloadFindingsCsv(): Promise<void> { return download('/reports/export/findings.csv', 'vulnmate-findings.csv') }
 export function getAIStatus(): Promise<AIStatus> { return request('/ai/status') }
 export async function login(email: string, password: string): Promise<AuthResponse> {
   return rememberAuth(await request<AuthResponse>(

@@ -15,6 +15,7 @@ from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
 from app.api.routes.learning import router as learning_router
 from app.api.routes.scopes import router as scopes_router
+from app.api.routes.reporting import router as reporting_router
 from app.api.routes.workspaces import router as workspaces_router
 from app.core.config import get_settings
 
@@ -57,3 +58,4 @@ app.include_router(assets_router, prefix=settings.api_prefix)
 app.include_router(scopes_router, prefix=settings.api_prefix)
 app.include_router(learning_router, prefix=settings.api_prefix)
 app.include_router(assessments_router, prefix=settings.api_prefix)
+app.include_router(reporting_router, prefix=settings.api_prefix)

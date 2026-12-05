@@ -481,17 +481,28 @@ def test_production_configuration_requires_secret_and_secure_cookie(monkeypatch)
         app_env="production",
         auth_secret_key="synthetic-test-production-key-32chars",
         auth_cookie_secure=True,
+        cors_origins="https://app.example.invalid",
     )
     assert settings.auth_cookie_secure is True
+
+
+def test_production_configuration_rejects_unsafe_cors_origins():
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, app_env="production", auth_secret_key="synthetic-test-production-key-32chars", auth_cookie_secure=True, cors_origins="*")
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, app_env="production", auth_secret_key="synthetic-test-production-key-32chars", auth_cookie_secure=True, cors_origins="http://app.example.invalid")
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, app_env="production", auth_secret_key="synthetic-test-production-key-32chars", auth_cookie_secure=True, cors_origins="https://app.example.invalid/path")
 
 
 def test_production_login_sets_secure_cookie(client, monkeypatch):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-test-production-key-32chars")
     monkeypatch.setenv("AUTH_COOKIE_SECURE", "true")
+    monkeypatch.setenv("CORS_ORIGINS", "https://app.example.invalid")
     get_settings.cache_clear()
     response = client.post(
-        "/api/auth/login", headers={"Origin": ORIGIN},
+        "/api/auth/login", headers={"Origin": "https://app.example.invalid"},
         json={"email": "test-owner@example.invalid", "password": PASSWORD},
     )
     assert response.status_code == 200

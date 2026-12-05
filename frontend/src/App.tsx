@@ -9,6 +9,8 @@ import { ScansPage } from './pages/ScansPage'
 import { FindingsPage } from './pages/FindingsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { UnavailablePage } from './pages/UnavailablePage'
+import { ReportsPage } from './pages/ReportsPage'
+import { ActivityPage } from './pages/ActivityPage'
 import { AuthResponse, getActiveWorkspaceId, getCurrentUser, getHealth, logout, selectWorkspace } from './services/api'
 import { LoginPage } from './pages/LoginPage'
 
@@ -73,7 +75,9 @@ export default function App() {
                 : page === 'overview' ? <OverviewPage key={`overview-${activeWorkspaceId}`} workspaceId={activeWorkspaceId} userEmail={auth.user.email} onNavigate={navigate} onOpenLesson={openLearningLesson} />
                   : page === 'scans' ? <ScansPage key={`scans-${activeWorkspaceId}`} role={activeWorkspace?.role ?? 'member'} />
                     : page === 'findings' ? <FindingsPage key={`findings-${activeWorkspaceId}`} />
-                      : page === 'settings' ? <SettingsPage key={`settings-${activeWorkspaceId}`} workspaceId={activeWorkspaceId} workspaceName={workspaceName} userEmail={auth.user.email} role={activeWorkspace?.role ?? 'member'} onWorkspaceRenamed={handleWorkspaceRenamed} />
+                      : page === 'reports' ? <ReportsPage key={`reports-${activeWorkspaceId}`} />
+                        : page === 'activity' ? <ActivityPage key={`activity-${activeWorkspaceId}`} />
+                          : page === 'settings' ? <SettingsPage key={`settings-${activeWorkspaceId}`} workspaceId={activeWorkspaceId} workspaceName={workspaceName} userEmail={auth.user.email} role={activeWorkspace?.role ?? 'member'} onWorkspaceRenamed={handleWorkspaceRenamed} />
                         : <UnavailablePage page={page} onNavigate={navigate} />}
     </main>
   </div>

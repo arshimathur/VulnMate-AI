@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # VulnMate AI
 
 VulnMate AI is a cybersecurity learning workspace. Its AI Security Mentor uses a provider-independent backend interface. The default provider is the deterministic `MockProvider`; Gemini and Groq adapters can be enabled through backend configuration. No vulnerability scanning, agent execution, or command execution is included.
@@ -137,7 +136,7 @@ Migration `0009_assessments_findings` adds workspace-scoped assessment orchestra
 
 Assessment creation requires an active, non-expired scope whose evaluator authorizes the asset's exact canonical target. An owner must review and confirm authorization, and the backend revalidates the scope at the execution boundary. The repository has no isolated scanner worker, DNS/CNAME validation and destination pinning, or redirect validation. Therefore the execution endpoint fails closed before any target request, marks the attempt as blocked/failed with `scanner_execution_unavailable`, and reports that no request was made. The UI does not claim an asset was scanned. Assessment profiles are planning labels, not currently executable checks. No HTTP header, TLS, cookie, port, crawling, or other network check is currently supported.
 
-Findings can be recorded as user-reported observations and tracked through open, confirmed, in-progress, fixed, accepted-risk, and false-positive statuses. User-provided CVSS values remain explicitly unverified. Setting a finding to fixed does not set technical verification; a verification request is recorded for a later authorized assessment. No scanner findings are generated automatically, and reports/PDF export are not implemented in this phase.
+Findings can be recorded as user-reported observations and tracked through open, confirmed, in-progress, fixed, accepted-risk, and false-positive statuses. User-provided CVSS values remain explicitly unverified. Setting a finding to fixed does not set technical verification; a verification request is recorded for a later authorized assessment. No scanner findings are generated automatically. Reports and PDF/CSV exports are generated from these saved records; they do not imply that scanning occurred.
 
 Finding AI analysis uses the configured provider abstraction and is labeled advisory. It is optional; findings remain usable when AI is unavailable. Credential detection blocks detected secrets before generation. Real providers require explicit confirmation that the bounded finding context contains no credentials or confidential client data. Provider failures use existing normalized errors; there is no mock fallback. AI output is not persisted as evidence and cannot execute commands or code.
 
@@ -166,6 +165,45 @@ python -m benchmarks.run --providers gemini groq --case-ids sqli_beginner sqli_e
 ```
 
 To limit any run, provide `--max-api-calls` (default 24; hard maximum 48). The benchmark does not retry failed cases; the first rate-limit response stops further calls to that provider and marks its remaining selected cases skipped, while other providers continue. Rate-limited runs are marked `partial` in the manifest. Results are written incrementally to the ignored `backend/benchmarks/results/` directory. Manifests capture both the selected dataset hash and source dataset hash. Exported fields and reviewer notes can be passed through the shared credential redactor; this heuristic cannot detect every possible secret, so use synthetic content and inspect exports before sharing. The separate review file hides provider/model identity until scoring is complete. See the [benchmark rubric](backend/benchmarks/RUBRIC.md) for setup, blind scoring, critical-failure handling, and interpretation.
-=======
-# VulnMate-AI
->>>>>>> origin/main
+
+
+## Final product completion
+
+### Reports and exports
+
+Reports are generated on demand from saved workspace assessments and findings. The report index and detail APIs, PDF exports, and findings CSV are authenticated and scoped to the selected workspace. Exported finding text uses the shared heuristic credential redactor. CSV values that could be interpreted as spreadsheet formulas are escaped. Heuristic detection cannot guarantee that every secret is found; review and sanitize material before sharing exports. No separate report snapshots are persisted.
+
+An assessment whose execution was blocked is explicitly reported as not performed. Current execution is disabled until the project has an isolated scanner worker, DNS/CNAME resolution and destination pinning, redirect validation, and resource limits. No target request is made. Findings entered by users remain marked as user-reported, and changing a status to Fixed does not establish technical verification. Reports preserve those provenance distinctions.
+
+### Workspace analytics and activity
+
+The Overview page reads asset, effective-scope, assessment, finding, remediation, and learning statistics from workspace records. Activity combines append-only metadata-only workspace audit events with learning events for the signed-in user. It does not expose request bodies, credentials, session data, or other users' private learning activity. Empty workspaces show zero counts and empty states rather than sample data.
+
+Reporting APIs: `GET /api/reports`, `GET /api/reports/assessments/{id}`, `GET /api/reports/findings/{id}`, the corresponding `/pdf` exports, and `GET /api/reports/export/findings.csv`. Workspace summaries are available at `GET /api/analytics/overview`; paginated and date/category-filtered events are available at `GET /api/activity`. Every endpoint requires an authenticated workspace selection and uses the same workspace membership validation as the rest of the application.
+
+### Deployment guidance
+
+For production, set `APP_ENV=production`, a unique high-entropy `AUTH_SECRET_KEY` of at least 32 characters, `AUTH_COOKIE_SECURE=true`, and comma-separated exact `CORS_ORIGINS` entries using HTTPS origins only (for example `https://app.example.org`). Wildcards, localhost, paths, credentials, and HTTP origins are rejected. Terminate HTTPS at a trusted deployment boundary and configure the frontend `VITE_API_BASE_URL` to the HTTPS API origin. Keep backend secrets in the deployment secret manager; never place AI keys in frontend build variables.
+
+The app currently uses SQLite. It is suitable for local development and small single-instance deployments, but production concurrency, backup, durability, and multi-instance needs may require PostgreSQL. That change would need a separately planned migration and deployment review; it is not part of this phase. The health endpoint verifies application/database availability, but no deployment has been performed or production environment verified.
+
+### Migration review
+
+The existing Alembic chain remains additive through `0010_cwe_verification_provenance`; this phase adds no migration. Revisions `0003`–`0007` add identity, session-token, audit/authorization, asset/scope, and evidence-expiry foundations; `0008` adds persistent learning; `0009` adds assessments and findings; `0010` marks user-supplied CWE references unverified. Migration tests exercise empty and populated temporary SQLite databases. After reviewing the pending chain, apply migrations manually from `backend/`:
+
+```sh
+.venv/bin/python -m alembic upgrade head
+```
+
+This command is intentionally not run against the local database during this phase.
+
+### Verification commands
+
+```sh
+cd backend && .venv/bin/python -m pytest
+cd ../frontend && npm run build
+node --experimental-strip-types --test tests/*.test.mjs
+cd .. && git diff --check
+```
+
+The frontend package currently has no `npm test` script; the two existing frontend test files run with Node's built-in test runner. No live provider calls, scans, DNS lookups, or external target requests are part of verification.

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Activity, ArrowRight, BookOpen, Clock3, GraduationCap, Package, RefreshCw, ShieldCheck, Sparkles, Target } from 'lucide-react'
 import { AppPage } from '../components/Sidebar'
-import { AssetList, getLearningActivity, getLearningProgress, listAssets, listScopes, ScopeList } from '../services/api'
+import { AssetList, getLearningActivity, getLearningProgress, getOverviewAnalytics, listAssets, listScopes, OverviewAnalytics, ScopeList } from '../services/api'
 import { curriculum, curriculumProgress, lessonComplete, levelStats, moduleIndex, recommendedLesson } from './learningCurriculum'
 import { LearningActivity as LocalLearningActivity, LearningProgress, mergePersistedLearningProgress, readLearningProgress, saveLearningProgress } from './learningProgress'
 
@@ -10,6 +10,8 @@ type OverviewData = { assets: AssetList; activeAssets: number; archivedAssets: n
 
 export function OverviewPage({ workspaceId, userEmail, onNavigate, onOpenLesson }: OverviewPageProps) {
   const [data, setData] = useState<OverviewData | null>(null)
+  const [analytics, setAnalytics] = useState<OverviewAnalytics | null>(null)
+  const [analyticsError, setAnalyticsError] = useState('')
   const [progress, setProgress] = useState<LearningProgress>(() => readLearningProgress(workspaceId))
   const [learningEvents, setLearningEvents] = useState<LocalLearningActivity[]>(progress.activity ?? [])
   const [learningSync, setLearningSync] = useState<'loading' | 'synced' | 'local-only'>('loading')
@@ -44,6 +46,12 @@ export function OverviewPage({ workspaceId, userEmail, onNavigate, onOpenLesson 
 
   useEffect(() => {
     let active = true
+    void getOverviewAnalytics().then((value) => { if (active) { setAnalytics(value); setAnalyticsError('') } }).catch((reason: unknown) => { if (active) setAnalyticsError(reason instanceof Error ? reason.message : 'Workspace analytics could not be loaded.') })
+    return () => { active = false }
+  }, [workspaceId, reload])
+
+  useEffect(() => {
+    let active = true
     void Promise.all([getLearningProgress(), getLearningActivity()]).then(([remote, events]) => {
       if (!active) return
       const activity = events.map((event) => ({ id: event.id, type: event.event_type as LocalLearningActivity['type'], lessonId: event.lesson_id ?? '', createdAt: event.occurred_at, score: event.score ?? undefined }))
@@ -57,6 +65,8 @@ export function OverviewPage({ workspaceId, userEmail, onNavigate, onOpenLesson 
 
   return <div className="page-content overview-page learning-dashboard">
     <header className="learning-welcome"><div><p className="eyebrow">YOUR CYBERSECURITY ACADEMY</p><h1>Welcome back, {name}</h1><p>Learn Security. Think Like a Hacker. Build Securely.</p><span className="learning-level-pill"><GraduationCap size={14} /> Current level · {currentLevel.level.number}: {currentLevel.level.title}</span></div><div className="overall-progress-card"><span>YOUR LEARNING JOURNEY</span><strong>{overallProgress}%</strong><div className="learning-progress-track"><i style={{ width: `${overallProgress}%` }} /></div><small>{completedLessons} of {totalLessons} curriculum lessons complete</small></div></header>
+
+    <section className="panel workspace-analytics-panel"><div className="panel-heading"><div><p className="eyebrow">WORKSPACE SECURITY</p><h2>Operations overview</h2><p>Live records only · assessments remain non-executing until safe scanner infrastructure exists.</p></div><button className="text-button" onClick={() => onNavigate('reports')}>Open reports <ArrowRight size={13}/></button></div>{analyticsError ? <div className="notice error" role="alert">{analyticsError}</div> : !analytics ? <div className="loading-state">Loading workspace analytics…</div> : <><div className="security-analytics-grid"><Metric label="Registered assets" value={analytics.assets.active ?? 0}/><Metric label="Active scopes" value={analytics.scopes.active ?? 0}/><Metric label="Assessments" value={Object.values(analytics.assessments).reduce((a,b) => a + b, 0)}/><Metric label="Blocked attempts" value={analytics.assessments.blocked ?? 0}/><Metric label="Findings" value={Object.values(analytics.findings_by_severity).reduce((a,b) => a + b, 0)}/><Metric label="Fixes verified" value={analytics.remediation.fix_verified ?? 0}/></div><div className="analytics-detail-grid"><section><h3>Finding severity</h3><div className="analytics-chip-row">{['critical','high','medium','low','informational','unknown'].map((key) => <span key={key}>{key} <b>{analytics.findings_by_severity[key] ?? 0}</b></span>)}</div></section><section><h3>Assessment status</h3><div className="analytics-chip-row">{['completed','failed','blocked','queued','draft'].map((key) => <span key={key}>{key} <b>{analytics.assessments[key] ?? 0}</b></span>)}</div></section></div><section className="analytics-recent"><div className="panel-heading"><h3>Recent workspace activity</h3><button className="text-button" onClick={() => onNavigate('activity')}>View all <ArrowRight size={12}/></button></div>{analytics.recent_activity.length ? analytics.recent_activity.slice(0,5).map((item) => <div className="analytics-recent-row" key={`${item.category}:${item.id}`}><span className={`activity-feed-dot ${item.category}`}/><span><b>{item.event_type.replace(/[._]/g, ' ')}</b><small>{new Date(item.occurred_at).toLocaleString()}</small></span></div>) : <p>No workspace activity recorded yet.</p>}</section></>}</section>
 
     <section className="continue-learning-card"><div className="continue-card-copy"><span className="continue-kicker"><Sparkles size={14} /> CONTINUE LEARNING</span><p className="eyebrow">LEVEL {next.level.number} · {next.level.title.toUpperCase()}</p><h2>{next.lesson.title}</h2><p>{next.lesson.summary}</p><div className="lesson-meta"><span><Clock3 size={13} /> About {next.lesson.minutes} min</span><span><BookOpen size={13} /> {next.lesson.kind === 'lab' ? 'Guided exercise' : next.lesson.kind === 'module' ? 'OWASP lesson' : 'Learning lesson'}</span></div><button className="primary-button" onClick={() => onOpenLesson(next.lesson.id)}>Continue lesson <ArrowRight size={15} /></button></div><div className="continue-card-art"><div className="learning-orbit orbit-a"/><div className="learning-orbit orbit-b"/><span><BookOpen size={31}/></span><i className="orbit-dot dot-a"/><i className="orbit-dot dot-b"/></div></section>
 
@@ -85,3 +95,4 @@ function lessonTitle(id: string): string {
   const module = moduleIndex.get(id)
   return module?.title ?? 'Learning activity'
 }
+function Metric({ label, value }: { label: string; value: number }) { return <div className="security-analytics-metric"><small>{label}</small><b>{value}</b></div> }
