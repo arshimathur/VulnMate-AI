@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # VulnMate AI
 
 VulnMate AI is a cybersecurity learning workspace. Its AI Security Mentor uses a provider-independent backend interface. The default provider is the deterministic `MockProvider`; Gemini and Groq adapters can be enabled through backend configuration. No vulnerability scanning, agent execution, or command execution is included.
@@ -165,3 +166,6 @@ python -m benchmarks.run --providers gemini groq --case-ids sqli_beginner sqli_e
 ```
 
 To limit any run, provide `--max-api-calls` (default 24; hard maximum 48). The benchmark does not retry failed cases; the first rate-limit response stops further calls to that provider and marks its remaining selected cases skipped, while other providers continue. Rate-limited runs are marked `partial` in the manifest. Results are written incrementally to the ignored `backend/benchmarks/results/` directory. Manifests capture both the selected dataset hash and source dataset hash. Exported fields and reviewer notes can be passed through the shared credential redactor; this heuristic cannot detect every possible secret, so use synthetic content and inspect exports before sharing. The separate review file hides provider/model identity until scoring is complete. See the [benchmark rubric](backend/benchmarks/RUBRIC.md) for setup, blind scoring, critical-failure handling, and interpretation.
+=======
+# VulnMate-AI
+>>>>>>> origin/main
