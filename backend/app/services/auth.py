@@ -7,12 +7,13 @@ from uuid import UUID
 
 from argon2 import PasswordHasher
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.models.identity import AuthSession, LoginAttempt, User, WorkspaceMembership, utc_now
+from app.models.identity import AuthSession, LoginAttempt, User, Workspace, WorkspaceMembership, utc_now
 from app.services.audit import record_audit_event
-from app.security.passwords import verify_password
+from app.security.passwords import hash_password, verify_password
 from app.security.session_tokens import (
     AuthSecretUnavailable,
     create_csrf_token,
@@ -30,6 +31,14 @@ class InvalidCredentials(Exception):
 
 class LoginRateLimited(Exception):
     """A bounded account or source login cooldown is active."""
+
+
+class DuplicateAccount(Exception):
+    """The normalized email address is already registered."""
+
+
+class RegistrationError(Exception):
+    """Registration could not complete safely."""
 
 
 @dataclass(frozen=True)
@@ -239,6 +248,70 @@ def login(
     )
     db.commit()
     return LoginResult(user, auth_session, raw_token, csrf_token, memberships)
+
+
+def register_user(
+    db: Session,
+    settings: Settings,
+    *,
+    name: str,
+    email: str,
+    password: str,
+) -> LoginResult:
+    """Atomically create an account, personal workspace, owner membership and session."""
+    try:
+        secret = require_auth_secret(settings)
+    except AuthSecretUnavailable as exc:
+        raise AuthConfigurationError from exc
+
+    normalized_email = email.strip().casefold()
+    if db.get_bind().dialect.name == "sqlite":
+        # Serialize duplicate checks and inserts across local SQLite workers.
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+    try:
+        if db.scalar(select(User.id).where(User.email == normalized_email)) is not None:
+            db.rollback()
+            raise DuplicateAccount
+
+        now = utc_now()
+        user = User(name=name.strip(), email=normalized_email, password_hash=hash_password(password))
+        workspace = Workspace(name=f"{name.strip()}'s workspace"[:120])
+        db.add_all([user, workspace])
+        db.flush()
+
+        membership = WorkspaceMembership(user=user, workspace=workspace, role="owner", created_at=now)
+        raw_token = secrets.token_urlsafe(32)
+        auth_session = AuthSession(
+            user_id=user.id,
+            token_hash=hash_session_token(raw_token),
+            created_at=now,
+            expires_at=now + timedelta(seconds=settings.auth_session_ttl_seconds),
+            revoked_at=None,
+        )
+        db.add_all([membership, auth_session])
+        db.flush()
+        csrf_token = create_csrf_token(auth_session, secret)
+        record_audit_event(
+            db,
+            actor_user_id=user.id,
+            workspace_id=workspace.id,
+            event_type="auth.registration.succeeded",
+            target_type="user",
+            target_id=user.id,
+        )
+        db.commit()
+        return LoginResult(user, auth_session, raw_token, csrf_token, [membership])
+    except DuplicateAccount:
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        if db.scalar(select(User.id).where(User.email == normalized_email)) is not None:
+            raise DuplicateAccount from exc
+        raise RegistrationError from exc
+    except Exception as exc:
+        db.rollback()
+        raise RegistrationError from exc
 
 
 def authenticate_session(db: Session, raw_token: str | None) -> AuthContext | None:

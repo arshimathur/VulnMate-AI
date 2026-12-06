@@ -42,6 +42,7 @@ from app.services.scopes import (
     update_scope_metadata,
     update_scope_rule,
 )
+from app.services.assessments import AssessmentNotFound, list_eligible_assessment_scopes
 
 router = APIRouter(prefix="/scopes", tags=["scopes"])
 
@@ -88,6 +89,19 @@ def list_scopes_route(
     return ScopeListResponse(
         items=[_scope_response(scope) for scope in scopes], total=total, limit=limit, offset=offset
     )
+
+
+@router.get("/eligible-for-asset", response_model=list[ScopeResponse])
+def list_eligible_scopes_route(
+    asset_id: UUID,
+    db: Session = Depends(get_db),
+    access: WorkspaceAccess = Depends(get_current_workspace_access),
+) -> list[ScopeResponse]:
+    try:
+        scopes = list_eligible_assessment_scopes(db, access, asset_id)
+    except AssessmentNotFound as exc:
+        raise HTTPException(status_code=404, detail="Asset not found.") from exc
+    return [_scope_response(scope) for scope in scopes]
 
 
 @router.get("/{scope_id}", response_model=ScopeResponse)

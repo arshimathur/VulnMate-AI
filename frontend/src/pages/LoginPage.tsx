@@ -2,9 +2,9 @@ import { FormEvent, useState } from 'react'
 import { Shield } from 'lucide-react'
 import { AuthResponse, login } from '../services/api'
 
-type LoginPageProps = { onLogin: (auth: AuthResponse) => void }
+type LoginPageProps = { onLogin: (auth: AuthResponse) => void; onCreateAccount: () => void }
 
-export function LoginPage({ onLogin }: LoginPageProps) {
+export function LoginPage({ onLogin, onCreateAccount }: LoginPageProps) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -35,5 +35,6 @@ export function LoginPage({ onLogin }: LoginPageProps) {
       {error && <p className="auth-error" role="alert">{error}</p>}
       <button className="primary-button auth-submit" type="submit" disabled={loading}>{loading ? 'Signing in…' : 'Sign in'}</button>
     </form>
+    <p className="auth-switch">New to VulnMate AI? <button type="button" onClick={onCreateAccount}>Create an account</button></p>
   </section></main>
 }

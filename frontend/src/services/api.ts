@@ -1,3 +1,7 @@
+import { parseRetryAfterSeconds } from './chatCooldown'
+import { addWorkspaceHeader, persistWorkspaceSelection, restoreWorkspaceSelection } from './workspaceSelection'
+import type { WorkspaceSelectionStorage } from './workspaceSelection'
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000/api'
 export type HealthResponse = { status: string; service: string; database: { status: string } }
 export type Mode = 'beginner' | 'expert'
@@ -5,7 +9,7 @@ export type ChatMessage = { id: number; session_id: string; role: 'user' | 'assi
 export type ChatSession = { id: string; title: string; mode: Mode; created_at: string; updated_at: string; messages?: ChatMessage[] }
 export type AIStatus = { provider: string; model: string; simulated: boolean; ready: boolean }
 export type AuthWorkspace = { id: string; name: string; role: 'owner' | 'member' }
-export type AuthResponse = { user: { id: string; email: string }; workspaces: AuthWorkspace[]; csrf_token: string }
+export type AuthResponse = { user: { id: string; email: string; name: string | null }; workspaces: AuthWorkspace[]; csrf_token: string }
 export type WorkspaceRole = AuthWorkspace['role']
 export type WorkspaceMember = { user_id: string; email: string; role: WorkspaceRole; created_at: string }
 export type AssetType = 'domain' | 'ip' | 'web_app'
@@ -81,14 +85,35 @@ export type OverviewAnalytics = { assets: Record<string, number>; scopes: Record
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 const CHAT_MESSAGE_TIMEOUT_MS = 105_000
+
+export class ApiRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly retryAfterSeconds: number | null,
+    readonly providerErrorCode: string | null,
+  ) {
+    super(message)
+    this.name = 'ApiRequestError'
+  }
+}
+
 let csrfToken: string | null = null
 let activeWorkspaceId: string | null = null
 let authorizedWorkspaceIds: string[] = []
+let activeUserId: string | null = null
+
+function workspaceStorage(): WorkspaceSelectionStorage {
+  try { return window.localStorage } catch {
+    return { getItem: () => null, setItem: () => undefined, removeItem: () => undefined }
+  }
+}
 
 function rememberAuth(auth: AuthResponse): AuthResponse {
   csrfToken = auth.csrf_token
+  activeUserId = auth.user.id
   authorizedWorkspaceIds = auth.workspaces.map((workspace) => workspace.id)
-  activeWorkspaceId = auth.workspaces.length === 1 ? auth.workspaces[0].id : null
+  activeWorkspaceId = restoreWorkspaceSelection(activeUserId, authorizedWorkspaceIds, workspaceStorage())
   return auth
 }
 
@@ -96,6 +121,7 @@ export function getActiveWorkspaceId(): string | null { return activeWorkspaceId
 export function selectWorkspace(id: string): boolean {
   if (!authorizedWorkspaceIds.includes(id)) return false
   activeWorkspaceId = id
+  if (activeUserId) persistWorkspaceSelection(activeUserId, id, workspaceStorage())
   return true
 }
 
@@ -108,10 +134,10 @@ async function request<T>(
   const method = (init?.method ?? 'GET').toUpperCase()
   const headers = new Headers(init?.headers)
   headers.set('Content-Type', 'application/json')
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !path.endsWith('/auth/login') && csrfToken) {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !path.endsWith('/auth/login') && !path.endsWith('/auth/register') && csrfToken) {
     headers.set('X-CSRF-Token', csrfToken)
   }
-  if (activeWorkspaceId) headers.set('X-Workspace-ID', activeWorkspaceId)
+  addWorkspaceHeader(headers, activeWorkspaceId)
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...init,
@@ -133,7 +159,12 @@ async function request<T>(
       if (typeof body.detail === 'string') detail = body.detail
       else if (body.detail && typeof body.detail.message === 'string') detail = body.detail.message
     } catch { /* retain status message */ }
-    throw new Error(detail)
+    throw new ApiRequestError(
+      detail,
+      response.status,
+      parseRetryAfterSeconds(response.headers.get('Retry-After')),
+      response.headers.get('X-AI-Error-Code'),
+    )
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
@@ -141,7 +172,7 @@ async function request<T>(
 
 async function download(path: string, filename: string): Promise<void> {
   const headers = new Headers()
-  if (activeWorkspaceId) headers.set('X-Workspace-ID', activeWorkspaceId)
+  addWorkspaceHeader(headers, activeWorkspaceId)
   const response = await fetch(`${API_BASE_URL}${path}`, { credentials: 'include', headers, signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS) })
   if (!response.ok) {
     let detail = `Request failed (${response.status})`
@@ -172,12 +203,17 @@ export async function login(email: string, password: string): Promise<AuthRespon
     '/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) },
   ))
 }
+export async function registerAccount(input: { name: string; email: string; password: string; password_confirmation: string }): Promise<AuthResponse> {
+  return rememberAuth(await request<AuthResponse>(
+    '/auth/register', { method: 'POST', body: JSON.stringify(input) },
+  ))
+}
 export async function getCurrentUser(): Promise<AuthResponse> {
   return rememberAuth(await request<AuthResponse>('/auth/me'))
 }
 export async function logout(): Promise<void> {
   try { await request<void>('/auth/logout', { method: 'POST' }) }
-  finally { csrfToken = null; activeWorkspaceId = null; authorizedWorkspaceIds = [] }
+  finally { csrfToken = null; activeWorkspaceId = null; authorizedWorkspaceIds = []; activeUserId = null }
 }
 export function listSessions(): Promise<ChatSession[]> { return request('/chat/sessions') }
 export function createSession(mode: Mode): Promise<ChatSession> {
@@ -219,6 +255,9 @@ export function listAssetScopes(id: string): Promise<AssetScopeSummary[]> {
 
 export function listScopes(filters: ScopeListFilters = {}): Promise<ScopeList> {
   return request(`/scopes${queryString({ limit: filters.limit, offset: filters.offset, status: filters.status })}`)
+}
+export function listEligibleScopesForAsset(assetId: string): Promise<Scope[]> {
+  return request(`/scopes/eligible-for-asset${queryString({ asset_id: assetId })}`)
 }
 
 export function listAssessments(filters: { limit?: number; offset?: number; status?: AssessmentStatus } = {}): Promise<AssessmentList> {

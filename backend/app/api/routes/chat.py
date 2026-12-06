@@ -134,6 +134,8 @@ async def create_message(
     except ProviderError as exc:
         _delete_empty_session(db, session_id, access.workspace.id)
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+        if exc.error_code == "provider_rate_limited_otpm":
+            headers = {**(headers or {}), "X-AI-Error-Code": exc.error_code}
         raise HTTPException(status_code=exc.status_code, detail=exc.public_message, headers=headers) from exc
     session.messages.sort(key=lambda message: (message.created_at, message.id))
     return _safe_session_response(session)

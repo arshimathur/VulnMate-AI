@@ -66,10 +66,12 @@ def test_identity_migration_from_empty_database(tmp_path):
         assert columns["workspace_id"]["nullable"] is True
         with engine.connect() as connection:
             assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
-            "0010_cwe_verification_provenance"
+            "0012_user_display_name"
             )
         auth_columns = {column["name"]: column for column in inspect(engine).get_columns("auth_sessions")}
         assert auth_columns["token_hash"]["nullable"] is True
+        user_columns = {column["name"]: column for column in inspect(engine).get_columns("users")}
+        assert user_columns["name"]["nullable"] is True
         assert any(
             index["name"] == "uq_auth_sessions_token_hash" and index["unique"]
             for index in inspect(engine).get_indexes("auth_sessions")
@@ -93,6 +95,65 @@ def test_identity_migration_from_empty_database(tmp_path):
         } <= triggers
     finally:
         engine.dispose()
+
+
+def test_display_name_migration_repairs_legacy_login_query(tmp_path):
+    from sqlalchemy import select
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.config import Settings
+    from app.models.identity import User
+    from app.security.passwords import hash_password
+    from app.services.auth import login
+
+    database_path = tmp_path / "legacy-login.sqlite"
+    _upgrade(database_path, "0011_learning_legacy_lessons")
+    user_id, workspace_id = uuid4().hex, uuid4().hex
+    password = "Synthetic-Legacy-Password-42!"
+    timestamp = "2026-12-06T00:00:00+00:00"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "INSERT INTO users (id,email,password_hash,is_active,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+            (user_id, "legacy-login@example.invalid", hash_password(password), 1, timestamp, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO workspaces (id,name,created_at) VALUES (?,?,?)",
+            (workspace_id, "Legacy workspace", timestamp),
+        )
+        connection.execute(
+            "INSERT INTO workspace_memberships (id,user_id,workspace_id,role,created_at) VALUES (?,?,?,?,?)",
+            (uuid4().hex, user_id, workspace_id, "owner", timestamp),
+        )
+
+    legacy_engine = create_engine(f"sqlite:///{database_path}")
+    LegacySession = sessionmaker(bind=legacy_engine, autoflush=False, autocommit=False)
+    try:
+        with LegacySession() as db:
+            with pytest.raises(OperationalError, match="no such column: users.name"):
+                db.scalar(select(User).where(User.email == "legacy-login@example.invalid"))
+    finally:
+        legacy_engine.dispose()
+
+    _upgrade(database_path, "head")
+    upgraded_engine = create_engine(f"sqlite:///{database_path}")
+    UpgradedSession = sessionmaker(bind=upgraded_engine, autoflush=False, autocommit=False)
+    settings = Settings(_env_file=None, auth_secret_key="synthetic-test-auth-key-with-32-bytes")
+    try:
+        with UpgradedSession() as db:
+            result = login(
+                db,
+                settings,
+                email="LEGACY-LOGIN@example.invalid",
+                password=password,
+                source_identifier="test-source",
+            )
+            assert result.user.id.hex == user_id
+            assert result.user.name is None
+            assert result.memberships[0].role == "owner"
+            assert result.raw_session_token
+    finally:
+        upgraded_engine.dispose()
 
 
 def test_learning_migration_preserves_populated_0007_workspace_records(tmp_path):
@@ -120,7 +181,7 @@ def test_learning_migration_preserves_populated_0007_workspace_records(tmp_path)
         assert connection.execute("SELECT id,status FROM asset_scopes").fetchall() == [(scope_id, "draft")]
         assert connection.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM learning_progress").fetchone()[0] == 0
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0010_cwe_verification_provenance"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0012_user_display_name"
         assert connection.execute("SELECT COUNT(*) FROM assessments").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 0
 
@@ -326,8 +387,11 @@ def test_assets_migration_preserves_populated_0005_database(tmp_path):
             table: connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
             for table in before
         }
-        assert after == before
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0010_cwe_verification_provenance"
+        assert after["users"] == [(*row, None) for row in before["users"]]
+        assert {table: rows for table, rows in after.items() if table != "users"} == {
+            table: rows for table, rows in before.items() if table != "users"
+        }
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0012_user_display_name"
         assert connection.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM asset_scopes").fetchone()[0] == 0
 
@@ -489,3 +553,39 @@ def test_asset_scope_guards_allow_revocation_but_freeze_active_scope(tmp_path):
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute("DELETE FROM authorization_evidence WHERE id = ?", (evidence_id,))
         connection.execute("UPDATE assets SET status = 'archived' WHERE id = ?", (asset_id,))
+
+
+def test_learning_progress_schema_reconciliation_preserves_existing_state(tmp_path):
+    database_path = tmp_path / "learning-schema-drift.sqlite"
+    _upgrade(database_path, "0010_cwe_verification_provenance")
+    user_id, workspace_id, progress_id = (uuid4().hex for _ in range(3))
+    timestamp = "2026-12-05T00:00:00+00:00"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "INSERT INTO users (id,email,password_hash,is_active,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+            (user_id, "learning-migration@example.invalid", "synthetic-hash", 1, timestamp, timestamp),
+        )
+        connection.execute("INSERT INTO workspaces (id,name,created_at) VALUES (?,?,?)", (workspace_id, "Learning workspace", timestamp))
+        connection.execute(
+            "INSERT INTO learning_progress (id,user_id,workspace_id,curriculum_version,completed_lessons,legacy_completed_lessons,bookmarks,legacy_quiz_scores,legacy_lab_state,legacy_import_sources,exercise_steps,last_lesson_id,lesson_activity_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (progress_id, user_id, workspace_id, "2025-v1", '["lesson-one"]', '["old-lesson"]', '["bookmarked-topic"]', '{"quiz":80}', '{"lab":{"challengeComplete":true}}', '["source"]', '{"exercise":2}', "lesson-one", '{"lesson-one":"2026-12-04T00:00:00+00:00"}', timestamp, timestamp),
+        )
+        # Simulate local schema drift while retaining the data the affected
+        # schema actually contained.
+        connection.execute("ALTER TABLE learning_progress DROP COLUMN legacy_completed_lessons")
+        connection.execute("UPDATE alembic_version SET version_num='0010_cwe_verification_provenance'")
+        connection.commit()
+
+    _upgrade(database_path, "head")
+    with sqlite3.connect(database_path) as connection:
+        columns = {row[1]: row for row in connection.execute("PRAGMA table_info(learning_progress)")}
+        assert "legacy_completed_lessons" in columns
+        assert columns["legacy_completed_lessons"][2].upper() == "JSON"
+        assert columns["legacy_completed_lessons"][3] == 1
+        row = connection.execute(
+            "SELECT completed_lessons, legacy_completed_lessons, bookmarks, legacy_quiz_scores, legacy_lab_state, legacy_import_sources, exercise_steps, last_lesson_id, lesson_activity_at FROM learning_progress WHERE id=?",
+            (progress_id,),
+        ).fetchone()
+        assert row == ('["lesson-one"]', "[]", '["bookmarked-topic"]', '{"quiz":80}', '{"lab":{"challengeComplete":true}}', '["source"]', '{"exercise":2}', "lesson-one", '{"lesson-one":"2026-12-04T00:00:00+00:00"}')
+        assert connection.execute("SELECT COUNT(*) FROM learning_progress").fetchone()[0] == 1
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0012_user_display_name"

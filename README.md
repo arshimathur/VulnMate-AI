@@ -189,7 +189,7 @@ The app currently uses SQLite. It is suitable for local development and small si
 
 ### Migration review
 
-The existing Alembic chain remains additive through `0010_cwe_verification_provenance`; this phase adds no migration. Revisions `0003`–`0007` add identity, session-token, audit/authorization, asset/scope, and evidence-expiry foundations; `0008` adds persistent learning; `0009` adds assessments and findings; `0010` marks user-supplied CWE references unverified. Migration tests exercise empty and populated temporary SQLite databases. After reviewing the pending chain, apply migrations manually from `backend/`:
+The existing Alembic chain remains additive through `0011_learning_legacy_lessons`. Revision `0011` reconciles the legacy learning JSON field if a local schema is missing it; clean databases already containing the field are unchanged by that revision. Revisions `0003`–`0007` add identity, session-token, audit/authorization, asset/scope, and evidence-expiry foundations; `0008` adds persistent learning; `0009` adds assessments and findings; `0010` marks user-supplied CWE references unverified. Migration tests exercise empty and populated temporary SQLite databases. After reviewing the pending chain, apply migrations manually from `backend/`:
 
 ```sh
 .venv/bin/python -m alembic upgrade head

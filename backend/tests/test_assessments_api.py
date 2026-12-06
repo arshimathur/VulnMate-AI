@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from app.db.session import get_db
 from app.main import app
-from app.models import Assessment, Asset, AssetScope, AuditEvent, Finding, FindingEvent, User, Workspace, WorkspaceMembership
+from app.models import Assessment, Asset, AssetScope, AuditEvent, AuthorizationEvidence, Finding, FindingEvent, ScopeRule, User, Workspace, WorkspaceMembership
 from app.services import assessments as assessment_service
 
 
@@ -84,6 +84,84 @@ def test_assessment_rejects_asset_scope_mismatch_and_cross_workspace_ids(client)
     assert client.get(f"/api/assessments/{foreign_assessment_id}").status_code == 404
     assert client.post(f"/api/assessments/{foreign_assessment_id}/authorize", json={"confirm_authorization": True}).status_code == 404
     assert client.post("/api/assessments", json={"asset_id": asset["id"], "scope_id": scope["id"], "assessment_type": "arbitrary_scan"}).status_code == 422
+
+
+def _seed_scope(db, *, user_id, workspace_id, asset_id, value, status="active", scope_expiry=None, evidence_expiry=None, include_value=None, exclude_value=None, add_evidence=True):
+    now = datetime.now(timezone.utc)
+    scope_expiry = scope_expiry or now + timedelta(days=10)
+    evidence_expiry = evidence_expiry or now + timedelta(days=10)
+    row = AssetScope(
+        workspace_id=workspace_id, asset_id=asset_id, status=status, expires_at=scope_expiry,
+        created_by_user_id=user_id, activated_at=now if status in {"active", "revoked"} else None,
+        revoked_at=now if status == "revoked" else None,
+    )
+    db.add(row); db.flush()
+    db.add(ScopeRule(scope_id=row.id, rule_type="domain", effect="include", canonical_value=include_value or value))
+    if exclude_value:
+        db.add(ScopeRule(scope_id=row.id, rule_type="domain", effect="exclude", canonical_value=exclude_value))
+    if add_evidence:
+        db.add(AuthorizationEvidence(scope_id=row.id, evidence_type="contract_reference", reference_code=f"SYNTHETIC-{uuid4()}", valid_from=now - timedelta(days=1), expires_at=evidence_expiry, created_by_user_id=user_id))
+    db.flush()
+    return row
+
+
+def test_eligible_scope_list_and_creation_fail_closed_for_ineligible_cases(client):
+    asset, eligible = _authorized_asset_and_scope(client, "eligible.example")
+    other_asset_response = client.post("/api/assets", json={"asset_type": "domain", "value": "other-linked.example"})
+    assert other_asset_response.status_code == 201
+    other_asset = other_asset_response.json()
+    db = _db()
+    try:
+        user = db.scalar(select(User)); workspace = db.scalar(select(Workspace))
+        expired = datetime.now(timezone.utc) - timedelta(days=1)
+        invalid = [
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=UUID(asset["id"]), value="eligible.example", status="draft"),
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=UUID(asset["id"]), value="eligible.example", status="revoked"),
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=UUID(asset["id"]), value="eligible.example", scope_expiry=expired),
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=UUID(asset["id"]), value="eligible.example", evidence_expiry=expired),
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=UUID(asset["id"]), value="eligible.example", add_evidence=False),
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=UUID(asset["id"]), value="eligible.example", include_value="different.example"),
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=UUID(asset["id"]), value="eligible.example", exclude_value="eligible.example"),
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=None, value="eligible.example"),
+            _seed_scope(db, user_id=user.id, workspace_id=workspace.id, asset_id=UUID(other_asset["id"]), value="eligible.example"),
+        ]
+        db.commit()
+        invalid_ids = [str(scope.id) for scope in invalid]
+    finally:
+        db.close()
+
+    listed = client.get(f"/api/scopes/eligible-for-asset?asset_id={asset['id']}")
+    assert listed.status_code == 200
+    assert [scope["id"] for scope in listed.json()] == [eligible["id"]]
+    assert client.get(f"/api/scopes/eligible-for-asset?asset_id={uuid4()}").status_code == 404
+    for scope_id in invalid_ids:
+        response = client.post("/api/assessments", json={"asset_id": asset["id"], "scope_id": scope_id, "assessment_type": "web_baseline"})
+        assert response.status_code == 409
+
+
+@pytest.mark.parametrize("invalidated_by", ["draft", "revoked", "expired_scope", "expired_evidence", "mismatched_asset"])
+def test_assessment_authorization_revalidates_scope_and_association(client, invalidated_by):
+    asset, scope = _authorized_asset_and_scope(client, f"recheck-{invalidated_by.replace('_', '-')}.example")
+    created = client.post("/api/assessments", json={"asset_id": asset["id"], "scope_id": scope["id"], "assessment_type": "web_baseline"})
+    assert created.status_code == 201
+    if invalidated_by == "revoked":
+        assert client.post(f"/api/scopes/{scope['id']}/revoke").status_code == 200
+    else:
+        db = _db()
+        try:
+            row = db.scalar(select(AssetScope).where(AssetScope.id == UUID(scope["id"])))
+            if invalidated_by == "draft":
+                row.status = "draft"; row.activated_at = None; row.revoked_at = None
+            elif invalidated_by == "expired_scope": row.expires_at = datetime.now(timezone.utc) - timedelta(days=1)
+            elif invalidated_by == "expired_evidence": row.evidence[0].expires_at = datetime.now(timezone.utc) - timedelta(days=1)
+            else:
+                other_asset = Asset(workspace_id=row.workspace_id, asset_type="domain", canonical_value=f"mismatch-{uuid4().hex[:8]}.example", status="active", created_by_user_id=row.created_by_user_id)
+                db.add(other_asset); db.flush(); row.asset_id = other_asset.id
+            db.commit()
+        finally:
+            db.close()
+    response = client.post(f"/api/assessments/{created.json()['id']}/authorize", json={"confirm_authorization": True})
+    assert response.status_code == 409
 
 
 def test_assessment_cancellation_and_workspace_history(client):

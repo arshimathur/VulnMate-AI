@@ -7,6 +7,7 @@ import pytest
 from app.ai.base import (
     ConversationMessage,
     ProviderAuthenticationError,
+    ProviderQuotaExceededError,
     ProviderRateLimitError,
     ProviderUnavailableError,
     normalize_provider_exception,
@@ -31,13 +32,20 @@ class FakeGeminiModels:
 
 
 class FakeGroqCompletions:
-    def __init__(self, response=None, error=None):
+    def __init__(self, response=None, error=None, errors=None):
         self.response = response or SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Groq answer"))])
         self.error = error
+        self.errors = list(errors or [])
+        self.calls = 0
         self.kwargs = None
 
     async def create(self, **kwargs):
+        self.calls += 1
         self.kwargs = kwargs
+        if self.errors:
+            error = self.errors.pop(0)
+            if error:
+                raise error
         if self.error:
             raise self.error
         return self.response
@@ -133,6 +141,50 @@ def test_groq_adapter_maps_system_and_history() -> None:
     assert completions.kwargs["model"] == "test-model"
 
 
+@pytest.mark.parametrize(("configured_limit", "expected_limit"), [(2048, 900), (900, 900), (640, 640)])
+def test_groq_requests_never_exceed_nine_hundred_output_tokens(configured_limit, expected_limit) -> None:
+    completions = FakeGroqCompletions()
+    provider = GroqProvider(
+        api_key="test-only", model="test-model", max_output_tokens=configured_limit,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+    )
+    asyncio.run(provider.generate(
+        system_prompt="bounded output", messages=[ConversationMessage("user", "synthetic question")], mode="beginner",
+    ))
+    assert completions.kwargs["max_tokens"] == expected_limit
+    assert completions.kwargs["max_tokens"] <= 900
+
+
+def test_groq_stream_requests_never_exceed_nine_hundred_output_tokens() -> None:
+    class StreamingCompletions:
+        def __init__(self):
+            self.kwargs = None
+
+        async def create(self, **kwargs):
+            self.kwargs = kwargs
+
+            async def chunks():
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="bounded"))])
+
+            return chunks()
+
+    completions = StreamingCompletions()
+    provider = GroqProvider(
+        api_key="test-only", model="test-model", max_output_tokens=2048,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+    )
+
+    async def collect():
+        return [part async for part in provider.stream(
+            system_prompt="bounded output", messages=[ConversationMessage("user", "synthetic question")], mode="expert",
+        )]
+
+    assert asyncio.run(collect()) == ["bounded"]
+    assert completions.kwargs["max_tokens"] == 900
+    assert completions.kwargs["max_tokens"] <= 900
+    assert completions.kwargs["stream"] is True
+
+
 def test_groq_error_logs_sanitized_structured_diagnostics(caplog) -> None:
     api_key = "fake-groq-key-must-not-be-logged"
     prompt = "synthetic Groq prompt must not be logged"
@@ -170,6 +222,146 @@ def test_groq_error_logs_sanitized_structured_diagnostics(caplog) -> None:
     UUID(record.request_id)
     for sensitive in (api_key, prompt, "raw provider body", "authorization"):
         assert sensitive not in caplog.text
+
+
+@pytest.mark.parametrize(("status", "body", "error_type", "public_phrase"), [
+    (429, {"error": {"type": "tokens", "code": "rate_limit_exceeded", "message": "Short tokens per minute (TPM) limit"}}, ProviderRateLimitError, "token-per-minute limit"),
+    (429, {"error": {"type": "tokens", "code": "rate_limit_exceeded", "message": "Daily tokens per day (TPD) cap reached; confidential upstream detail"}}, ProviderQuotaExceededError, "daily usage limit was reached"),
+    (402, {"error": {"type": "billing_error", "code": "insufficient_quota", "message": "Sensitive billing response"}}, ProviderQuotaExceededError, "quota appears exhausted"),
+])
+def test_groq_rate_limit_and_quota_errors_are_distinguished_safely(status, body, error_type, public_phrase, caplog):
+    class FakeSDKError(Exception):
+        status_code = status
+        response = SimpleNamespace(status_code=status, headers={"retry-after": "1"})
+
+        def __init__(self):
+            self.body = body
+
+    raw_message = body["error"]["message"]
+    completions = FakeGroqCompletions(error=FakeSDKError())
+    provider = GroqProvider(
+        api_key="fake-key-not-for-logs", model="groq-test-model", max_retries=1,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+    )
+    with caplog.at_level("WARNING", logger="app.ai.groq"):
+        with pytest.raises(error_type) as raised:
+            asyncio.run(provider.generate(system_prompt="synthetic", messages=[ConversationMessage("user", "question")], mode="beginner"))
+
+    assert public_phrase in raised.value.public_message
+    assert raw_message not in raised.value.public_message
+    assert raw_message not in caplog.text
+    assert "fake-key-not-for-logs" not in caplog.text
+    assert completions.calls == (2 if error_type is ProviderRateLimitError else 1)
+    assert caplog.records[-1].normalized_error_category == raised.value.error_code
+
+
+@pytest.mark.parametrize(("message", "code", "error_type", "category", "public_phrase", "safe_code"), [
+    ("Output tokens per minute (OTPM) limit reached; confidential detail", "rate_limit_exceeded", "tokens", "provider_rate_limited_otpm", "output-token-per-minute limit", "rate_limit_exceeded"),
+    ("Tokens per minute (TPM) limit reached", "rate_limit_exceeded", "tokens", "provider_rate_limited_tpm", "token-per-minute limit", "rate_limit_exceeded"),
+    ("Requests per minute (RPM) limit reached", "rate_limit_exceeded", "requests", "provider_rate_limited_rpm", "request-per-minute limit", "rate_limit_exceeded"),
+    ("Daily requests per day (RPD) cap reached", "daily_limit_exceeded", "requests", "provider_quota_exceeded", "daily usage limit was reached", "daily_limit_exceeded"),
+    ("opaque provider detail containing confidential synthetic value", "rate_limit_exceeded", "tokens", "provider_rate_limited", "temporarily rate limited", "rate_limit_exceeded"),
+])
+def test_groq_rate_limit_dimensions_are_safely_classified_and_logged(
+    message, code, error_type, category, public_phrase, safe_code, caplog,
+):
+    class StructuredRateLimit(Exception):
+        status_code = 429
+        response = SimpleNamespace(status_code=429, headers={"retry-after": "10", "authorization": "never-log-header"})
+
+        def __init__(self):
+            self.body = {"error": {"type": error_type, "code": code, "message": message}}
+
+        def __str__(self):
+            return f"{message}; authorization=never-log-header; prompt=synthetic private prompt"
+
+    completions = FakeGroqCompletions(error=StructuredRateLimit())
+    provider = GroqProvider(
+        api_key="synthetic-api-key-never-log", model="groq-test-model", max_retries=0,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+    )
+    with caplog.at_level("WARNING", logger="app.ai.groq"):
+        with pytest.raises((ProviderRateLimitError, ProviderQuotaExceededError)) as raised:
+            asyncio.run(provider.generate(
+                system_prompt="private system prompt", messages=[ConversationMessage("user", "private prompt")], mode="beginner",
+            ))
+
+    assert raised.value.error_code == category
+    assert public_phrase in raised.value.public_message
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.provider_error_code == safe_code
+    assert record.normalized_error_category == category
+    assert record.upstream_http_status == 429
+    assert record.max_tokens == 900 and record.retry_count == 0
+    for sensitive in (message, "never-log-header", "synthetic-api-key-never-log", "private system prompt", "private prompt"):
+        assert sensitive not in caplog.text
+
+
+@pytest.mark.parametrize(("retry_after", "expected"), [(None, 60), (20, 60), (60, 60), (95, 95)])
+def test_groq_otpm_retry_delay_has_sixty_second_floor_and_respects_longer_values(retry_after, expected):
+    class OTPMRateLimit(Exception):
+        status_code = 429
+        response = SimpleNamespace(
+            status_code=429,
+            headers={} if retry_after is None else {"retry-after": str(retry_after)},
+        )
+        body = {"error": {
+            "type": "tokens", "code": "rate_limit_exceeded",
+            "message": "Output tokens per minute (OTPM) limit reached",
+        }}
+
+    provider = GroqProvider(
+        api_key="synthetic-key", model="groq-test-model", max_retries=0,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=FakeGroqCompletions(error=OTPMRateLimit()))),
+    )
+    with pytest.raises(ProviderRateLimitError) as raised:
+        asyncio.run(provider.generate(
+            system_prompt="synthetic", messages=[ConversationMessage("user", "synthetic")], mode="beginner",
+        ))
+    assert raised.value.error_code == "provider_rate_limited_otpm"
+    assert raised.value.retry_after == expected
+
+
+def test_groq_retries_once_after_bounded_retry_after_without_duplicate_generation(monkeypatch):
+    from app.ai import base
+
+    class FakeSDKError(Exception):
+        status_code = 429
+        response = SimpleNamespace(status_code=429, headers={"retry-after": "1"})
+        body = {"error": {"type": "tokens", "code": "rate_limit_exceeded", "message": "Temporary TPM limit"}}
+
+    delays = []
+
+    async def record_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(base.asyncio, "sleep", record_sleep)
+    completions = FakeGroqCompletions(errors=[FakeSDKError(), None])
+    provider = GroqProvider(
+        api_key="fake-key", model="groq-test-model", max_retries=1,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+    )
+    answer = asyncio.run(provider.generate(system_prompt="synthetic", messages=[ConversationMessage("user", "question")], mode="expert"))
+    assert answer == "Groq answer"
+    assert completions.calls == 2
+    assert delays == [1]
+
+
+def test_groq_does_not_retry_rate_limit_when_retry_after_exceeds_bound():
+    class FakeSDKError(Exception):
+        status_code = 429
+        response = SimpleNamespace(status_code=429, headers={"retry-after": "10"})
+        body = {"error": {"type": "tokens", "code": "rate_limit_exceeded", "message": "Temporary TPM limit"}}
+
+    completions = FakeGroqCompletions(error=FakeSDKError())
+    provider = GroqProvider(
+        api_key="fake-key", model="groq-test-model", max_retries=1,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+    )
+    with pytest.raises(ProviderRateLimitError):
+        asyncio.run(provider.generate(system_prompt="synthetic", messages=[ConversationMessage("user", "question")], mode="expert"))
+    assert completions.calls == 1
 
 
 def test_groq_error_without_upstream_status_logs_none(caplog) -> None:

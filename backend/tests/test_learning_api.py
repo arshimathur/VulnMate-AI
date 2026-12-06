@@ -225,3 +225,12 @@ def test_legacy_import_is_explicit_merge_only_and_idempotent(client):
         assert db.scalar(select(func.count(Achievement.id)).where(Achievement.achievement_id == "first-perfect-quiz")) == 0
     finally:
         db.close()
+
+
+def test_learning_progress_and_dashboard_analytics_endpoints_are_available(client):
+    progress = client.get("/api/learning/progress")
+    assert progress.status_code == 200
+    assert progress.json()["legacy_completed_lessons"] == []
+    dashboard = client.get("/api/analytics/overview")
+    assert dashboard.status_code == 200
+    assert dashboard.json()["learning"]["completed_lessons"] == 0

@@ -86,7 +86,7 @@ def export_findings_csv(db: Session, access: WorkspaceAccess, *, severity: str |
         # Guard spreadsheet formula execution after CSV quoting.
         return "'" + text if text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else text
     for row in rows:
-        writer.writerow([str(row.id), cell(row.title), row.severity, row.status, str(row.asset_id), row.evidence_source, row.cvss_score, row.cvss_verified, cell(row.cwe_id), row.cwe_verified, cell(row.remediation), row.created_at.isoformat()])
+        writer.writerow([str(row.id), cell(row.title), row.severity, row.status, str(row.asset_id), row.evidence_source, row.cvss_score, row.cvss_verified, cell(row.cwe_id), row.cwe_verified, cell(row.remediation_notes), row.created_at.isoformat()])
     return output.getvalue()
 
 
@@ -147,12 +147,16 @@ def report_pdf_lines(report: dict, kind: str) -> list[str]:
         for key, count in report["findings_summary"]["by_severity"].items(): add(key.title(), count)
         for finding in report["findings"]:
             lines += ["", f"{finding['severity'].upper()} · {finding['title']}"]
-            add("Source", finding["evidence_source"]); add("Description", finding["description"]); add("Evidence", finding["evidence"]); add("Remediation", finding["remediation"]); add("Status", finding["status"])
+            add("Source", finding["evidence_source"]); add("Description", finding["description"]); add("Evidence", finding["evidence"]); add("Remediation", finding["remediation_notes"]); add("Remediation guidance", finding["remediation"]); add("Status", finding["status"])
         lines += ["", "Limitations"] + report["limitations"] + ["", "Recommendations"] + report["recommendations"]
     else:
         f = report["finding"]
-        for key in ("title", "description", "severity", "cvss_score", "cvss_verified", "cwe_id", "cwe_verified", "owasp_category", "evidence_source", "evidence", "root_cause", "impact", "remediation", "status", "fix_verified"):
+        for key in ("title", "description", "severity", "cvss_score", "cvss_verified", "cwe_id", "cwe_verified", "owasp_category", "evidence_source", "evidence", "root_cause", "impact"):
             add(key.replace("_", " ").title(), f.get(key))
+        add("Remediation", f.get("remediation_notes"))
+        add("Remediation guidance", f.get("remediation"))
+        add("Status", f.get("status"))
+        add("Fix verified", f.get("fix_verified"))
         add("Affected asset", report["asset"]["label"]); lines += ["", "History"]
         for event in f["history"]: add(event["event_type"], event["created_at"])
         lines.append("A fixed workflow status is not technical verification.")

@@ -30,6 +30,7 @@ def test_login_sets_http_only_cookie_and_stores_only_token_hash(client):
     assert response.status_code == 200
     payload = response.json()
     assert payload["user"]["email"] == "test-owner@example.invalid"
+    assert payload["user"]["name"] is None
     assert payload["workspaces"][0]["role"] == "owner"
     assert payload["csrf_token"]
     assert "test-session-token-that-is-never-used-outside-this-test" not in response.text
@@ -97,6 +98,7 @@ def test_auth_me_returns_safe_identity_and_refreshable_csrf(client):
     assert body["user"] == {
         "id": body["user"]["id"],
         "email": "test-owner@example.invalid",
+        "name": None,
     }
     assert "password_hash" not in response.text
     assert body["csrf_token"]
@@ -509,6 +511,168 @@ def test_production_login_sets_secure_cookie(client, monkeypatch):
     assert "secure" in response.headers["set-cookie"].lower()
 
 
-def test_registration_endpoint_is_not_available(client):
-    response = client.post("/api/auth/register", headers={"Origin": ORIGIN}, json={})
-    assert response.status_code == 404
+def test_registration_creates_owner_workspace_and_authenticated_session(client, caplog):
+    from app.models import AuditEvent
+    from app.security.passwords import verify_password
+
+    password = "Example-Strong-Pass-42!"
+    response = client.post("/api/auth/register", headers={"Origin": ORIGIN}, json={
+        "name": "  Jordan Example  ",
+        "email": " JORDAN@Example.Invalid ",
+        "password": password,
+        "password_confirmation": password,
+    })
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["user"]["email"] == "jordan@example.invalid"
+    assert body["user"]["name"] == "Jordan Example"
+    assert len(body["workspaces"]) == 1
+    workspace = body["workspaces"][0]
+    assert workspace["name"] == "Jordan Example's workspace"
+    assert workspace["role"] == "owner"
+    assert body["csrf_token"]
+    assert "password_hash" not in response.text and password not in response.text
+    assert password not in caplog.text
+    cookie = response.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=lax" in cookie
+    raw_token = response.cookies.get("vulnmate_session")
+    assert raw_token and raw_token not in response.text
+
+    generator, db = _database_session()
+    try:
+        user = db.scalar(select(User).where(User.email == "jordan@example.invalid"))
+        assert user is not None and user.name == "Jordan Example"
+        assert user.password_hash != password and verify_password(password, user.password_hash)
+        membership = db.scalar(select(WorkspaceMembership).where(WorkspaceMembership.user_id == user.id))
+        assert membership is not None and membership.workspace_id.hex == workspace["id"].replace("-", "")
+        assert membership.role == "owner"
+        assert len(user.memberships) == 1 and len(user.auth_sessions) == 1
+        assert user.auth_sessions[0].token_hash == hash_session_token(raw_token)
+        assert db.scalar(select(AuditEvent).where(AuditEvent.event_type == "auth.registration.succeeded")) is not None
+    finally:
+        generator.close()
+
+    client.headers["X-CSRF-Token"] = body["csrf_token"]
+    client.headers["X-Workspace-ID"] = workspace["id"]
+    assert client.get("/api/auth/me").json()["user"]["name"] == "Jordan Example"
+    assert client.post("/api/chat/sessions", json={"mode": "beginner"}).status_code == 201
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("name", "  "),
+    ("email", "not-an-email"),
+    ("password", "weak"),
+    ("password", "lowercase-only-password"),
+])
+def test_registration_rejects_invalid_fields_without_echo_or_partial_records(client, field, value):
+    payload = {
+        "name": "Synthetic User",
+        "email": "new-user@example.invalid",
+        "password": "Example-Strong-Pass-42!",
+        "password_confirmation": "Example-Strong-Pass-42!",
+    }
+    payload[field] = value
+    response = client.post("/api/auth/register", headers={"Origin": ORIGIN}, json=payload)
+    assert response.status_code == 422
+    assert value not in response.text
+    assert "Example-Strong-Pass-42!" not in response.text
+    generator, db = _database_session()
+    try:
+        assert db.scalar(select(User).where(User.email == "new-user@example.invalid")) is None
+    finally:
+        generator.close()
+
+
+def test_registration_rejects_password_confirmation_and_client_supplied_roles(client):
+    payload = {
+        "name": "Synthetic User", "email": "new-user@example.invalid",
+        "password": "Example-Strong-Pass-42!", "password_confirmation": "Different-Strong-Pass-51!",
+    }
+    mismatch = client.post("/api/auth/register", headers={"Origin": ORIGIN}, json=payload)
+    assert mismatch.status_code == 422
+    assert "Example-Strong-Pass-42!" not in mismatch.text
+    assert "Different-Strong-Pass-51!" not in mismatch.text
+
+    payload["password_confirmation"] = payload["password"]
+    payload["role"] = "owner"
+    role = client.post("/api/auth/register", headers={"Origin": ORIGIN}, json=payload)
+    assert role.status_code == 422
+    assert "owner" not in role.text
+
+
+def test_registration_duplicate_email_is_case_insensitive_and_clear(client):
+    password = "Example-Strong-Pass-42!"
+    first = client.post("/api/auth/register", headers={"Origin": ORIGIN}, json={
+        "name": "Jordan", "email": "jordan@example.invalid", "password": password,
+        "password_confirmation": password,
+    })
+    duplicate = client.post("/api/auth/register", headers={"Origin": ORIGIN}, json={
+        "name": "Another Jordan", "email": " JORDAN@EXAMPLE.INVALID ", "password": password,
+        "password_confirmation": password,
+    })
+    assert first.status_code == 201
+    assert duplicate.status_code == 409
+    assert duplicate.json() == {"detail": "An account with this email already exists. Sign in instead."}
+    assert password not in duplicate.text
+
+    generator, db = _database_session()
+    try:
+        assert db.query(User).filter(User.email == "jordan@example.invalid").count() == 1
+        assert db.query(Workspace).filter(Workspace.name == "Jordan's workspace").count() == 1
+    finally:
+        generator.close()
+
+
+def test_registration_requires_allowed_origin(client):
+    password = "Example-Strong-Pass-42!"
+    response = client.post("/api/auth/register", headers={"Origin": "https://attacker.invalid"}, json={
+        "name": "Synthetic User", "email": "new-user@example.invalid", "password": password,
+        "password_confirmation": password,
+    })
+    assert response.status_code == 403
+    generator, db = _database_session()
+    try:
+        assert db.scalar(select(User).where(User.email == "new-user@example.invalid")) is None
+    finally:
+        generator.close()
+
+
+def test_concurrent_duplicate_registration_creates_only_one_account(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.base import Base
+    from app.services.auth import DuplicateAccount, register_user
+
+    database_path = tmp_path / "concurrent-registration.sqlite"
+    engine = create_engine(f"sqlite:///{database_path}", connect_args={"timeout": 10})
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    password = "Example-Strong-Pass-42!"
+    settings = get_settings()
+
+    def create_account():
+        with session_factory() as db:
+            try:
+                register_user(
+                    db, settings, name="Concurrent User", email="concurrent@example.invalid", password=password,
+                )
+                return "created"
+            except DuplicateAccount:
+                return "duplicate"
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: create_account(), range(2)))
+        assert sorted(results) == ["created", "duplicate"]
+        with session_factory() as db:
+            assert db.query(User).filter(User.email == "concurrent@example.invalid").count() == 1
+            assert db.query(Workspace).filter(Workspace.name == "Concurrent User's workspace").count() == 1
+            user = db.scalar(select(User).where(User.email == "concurrent@example.invalid"))
+            assert user is not None and len(user.memberships) == 1 and user.memberships[0].role == "owner"
+            assert len(user.auth_sessions) == 1
+    finally:
+        engine.dispose()

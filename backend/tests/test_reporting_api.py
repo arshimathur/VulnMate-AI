@@ -1,3 +1,5 @@
+import csv
+import io
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -64,6 +66,7 @@ def test_report_redaction_and_csv_formula_safety(client):
     try:
         finding = db.scalar(select(Finding).where(Finding.id == UUID(finding_id)))
         finding.description = "api_key=synthetic_secret_value_123456"
+        finding.remediation_notes = "api_key=synthetic_secret_value_123456"
         db.commit()
     finally: db.close()
     report = client.get(f"/api/reports/findings/{finding_id}")
@@ -74,6 +77,29 @@ def test_report_redaction_and_csv_formula_safety(client):
     assert csv_response.status_code == 200
     assert "'=HYPERLINK" in csv_response.text
     assert "synthetic_secret" not in csv_response.text
+    assert "[REDACTED: credential-like content detected]" in csv_response.text
+
+
+def test_findings_csv_exports_saved_remediation_notes(client):
+    _, finding_id, _ = _seed_assessment_and_finding(client)
+    note = "Updated the access check and added a regression test for workspace isolation."
+    db = _db()
+    try:
+        finding = db.scalar(select(Finding).where(Finding.id == UUID(finding_id)))
+        finding.remediation_notes = note
+        db.commit()
+    finally:
+        db.close()
+
+    response = client.get("/api/reports/export/findings.csv")
+    assert response.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(response.text)))
+    exported = next(row for row in rows if row["id"] == finding_id)
+    assert exported["remediation"] == note
+    assert list(rows[0].keys()) == [
+        "id", "title", "severity", "status", "asset_id", "evidence_source",
+        "cvss_score", "cvss_verified", "cwe_id", "cwe_verified", "remediation", "created_at",
+    ]
 
 
 def test_pdf_export_and_activity_are_real_and_authenticated(client):
@@ -86,6 +112,72 @@ def test_pdf_export_and_activity_are_real_and_authenticated(client):
     assert activity.json()["total"] >= 0
     unauthenticated = client.__class__(client.app)
     assert unauthenticated.get("/api/analytics/overview").status_code == 401
+
+
+def test_finding_pdf_includes_saved_remediation_notes_without_inferencing_verification(client):
+    assessment_id, finding_id, _ = _seed_assessment_and_finding(client)
+    note = "Replaced string concatenation with parameterized queries and added regression coverage."
+    db = _db()
+    try:
+        finding = db.scalar(select(Finding).where(Finding.id == UUID(finding_id)))
+        finding.remediation_notes = note
+        finding.status = "fixed"
+        finding.fix_verified = False
+        finding.cvss_verified = False
+        finding.cwe_verified = False
+        db.commit()
+    finally:
+        db.close()
+
+    report = client.get(f"/api/reports/findings/{finding_id}")
+    assert report.status_code == 200
+    payload = report.json()
+    assert payload["finding"]["remediation_notes"] == note
+    assert payload["finding"]["status"] == "fixed"
+    assert payload["finding"]["fix_verified"] is False
+    assert payload["provenance"]["source"] == "user_reported"
+    assert payload["provenance"]["cvss_verified"] is False
+    assert payload["provenance"]["cwe_verified"] is False
+
+    pdf = client.get(f"/api/reports/findings/{finding_id}/pdf")
+    assert pdf.status_code == 200
+    assert pdf.content.startswith(b"%PDF-1.4")
+    assert b"(Remediation: Replaced string concatenation with parameterized queries and added) Tj" in pdf.content
+    assert b"(regression coverage.) Tj" in pdf.content
+    assert b"(Remediation guidance: Review and correct the reported control.) Tj" in pdf.content
+    assert b"(Status: fixed) Tj" in pdf.content
+    assert b"(Fix verified: False) Tj" in pdf.content
+
+    assessment_pdf = client.get(f"/api/reports/assessments/{assessment_id}/pdf")
+    assert assessment_pdf.status_code == 200
+    assert b"(Remediation: Replaced string concatenation with parameterized queries and added) Tj" in assessment_pdf.content
+    assert b"(Remediation guidance: Review and correct the reported control.) Tj" in assessment_pdf.content
+
+
+def test_finding_pdf_redacts_saved_remediation_notes_and_shows_empty_fallback(client):
+    _, finding_id, _ = _seed_assessment_and_finding(client)
+    db = _db()
+    try:
+        finding = db.scalar(select(Finding).where(Finding.id == UUID(finding_id)))
+        finding.remediation_notes = "api_key=synthetic_pdf_test_secret_123456"
+        db.commit()
+    finally:
+        db.close()
+    redacted_pdf = client.get(f"/api/reports/findings/{finding_id}/pdf")
+    assert redacted_pdf.status_code == 200
+    assert b"synthetic_pdf_test_secret" not in redacted_pdf.content
+    assert b"[REDACTED: credential-like content detected]" in redacted_pdf.content
+
+    db = _db()
+    try:
+        finding = db.scalar(select(Finding).where(Finding.id == UUID(finding_id)))
+        finding.remediation_notes = None
+        db.commit()
+    finally:
+        db.close()
+    empty_pdf = client.get(f"/api/reports/findings/{finding_id}/pdf")
+    assert empty_pdf.status_code == 200
+    assert b"(Remediation: Not provided) Tj" in empty_pdf.content
 
 
 def test_analytics_only_counts_current_workspace_records(client):

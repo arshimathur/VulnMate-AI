@@ -6,7 +6,7 @@ from app.api.dependencies.auth import get_current_auth, validate_request_origin
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.identity import WorkspaceMembership
-from app.schemas.auth import AuthResponse, AuthUserResponse, AuthWorkspaceResponse, LoginRequest
+from app.schemas.auth import AuthResponse, AuthUserResponse, AuthWorkspaceResponse, LoginRequest, RegistrationRequest
 from app.security.session_tokens import (
     AuthSecretUnavailable,
     create_csrf_token,
@@ -16,10 +16,12 @@ from app.security.session_tokens import (
 from app.services.auth import (
     AuthConfigurationError,
     AuthContext,
+    DuplicateAccount,
     InvalidCredentials,
     LoginRateLimited,
     authenticate_session,
     login as perform_login,
+    register_user,
     revoke_session,
 )
 
@@ -60,10 +62,42 @@ def _auth_response(user, memberships, csrf_token: str) -> AuthResponse:
                 AuthWorkspaceResponse(id=workspace.id, name=workspace.name, role=membership.role)
             )
     return AuthResponse(
-        user=AuthUserResponse(id=user.id, email=user.email),
+        user=AuthUserResponse(id=user.id, email=user.email, name=user.name),
         workspaces=workspaces,
         csrf_token=csrf_token,
     )
+
+
+@router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+def register(
+    payload: RegistrationRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    validate_request_origin(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        result = register_user(
+            db,
+            get_settings(),
+            name=payload.name,
+            email=payload.email,
+            password=payload.password,
+        )
+    except DuplicateAccount as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists. Sign in instead.",
+        ) from exc
+    except (AuthConfigurationError, AuthSecretUnavailable) as exc:
+        raise HTTPException(status_code=503, detail="Authentication is not configured.") from exc
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Account registration is temporarily unavailable.") from exc
+
+    _set_session_cookie(response, result.raw_session_token)
+    return _auth_response(result.user, result.memberships, result.csrf_token)
 
 
 @router.post("/login", response_model=AuthResponse)

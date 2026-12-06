@@ -53,6 +53,33 @@ def _ensure_target_authorized(scope: AssetScope, target_type: str, target_value:
         raise AssessmentAuthorizationDenied
 
 
+def list_eligible_assessment_scopes(db: Session, access: WorkspaceAccess, asset_id: UUID) -> list[AssetScope]:
+    """Return linked scopes that pass the same evaluator used by mutations."""
+    asset = db.scalar(select(Asset).where(Asset.id == asset_id, Asset.workspace_id == access.workspace.id))
+    if asset is None:
+        raise AssessmentNotFound
+    if asset.status != "active":
+        return []
+    target_type, target_value = _asset_target(asset)
+    scopes = db.scalars(
+        select(AssetScope)
+        .where(
+            AssetScope.workspace_id == access.workspace.id,
+            AssetScope.asset_id == asset.id,
+        )
+        .options(selectinload(AssetScope.rules), selectinload(AssetScope.evidence))
+        .order_by(AssetScope.created_at.desc(), AssetScope.id.asc())
+    ).all()
+    eligible = []
+    for scope in scopes:
+        decision = evaluate_scope_target(
+            _scope_input(scope), target_type=target_type, target_value=target_value
+        )
+        if decision.authorized:
+            eligible.append(scope)
+    return eligible
+
+
 def _load_assessment(db: Session, access: WorkspaceAccess, assessment_id: UUID) -> Assessment:
     row = db.scalar(select(Assessment).where(Assessment.id == assessment_id, Assessment.workspace_id == access.workspace.id))
     if row is None:
@@ -74,7 +101,7 @@ def create_assessment(db: Session, access: WorkspaceAccess, *, asset_id: UUID, s
     scope = db.scalar(select(AssetScope).where(AssetScope.id == scope_id, AssetScope.workspace_id == access.workspace.id).options(selectinload(AssetScope.rules), selectinload(AssetScope.evidence)))
     if asset is None or scope is None:
         raise AssessmentNotFound
-    if asset.status != "active" or (scope.asset_id is not None and scope.asset_id != asset.id):
+    if asset.status != "active" or scope.asset_id != asset.id:
         raise AssessmentAuthorizationDenied
     target_type, target_value = _asset_target(asset)
     _ensure_target_authorized(scope, target_type, target_value)
@@ -109,7 +136,7 @@ def confirm_assessment_authorization(db: Session, access: WorkspaceAccess, asses
         raise AssessmentConflict
     asset = db.scalar(select(Asset).where(Asset.id == row.asset_id, Asset.workspace_id == access.workspace.id))
     scope = db.scalar(select(AssetScope).where(AssetScope.id == row.scope_id, AssetScope.workspace_id == access.workspace.id).options(selectinload(AssetScope.rules), selectinload(AssetScope.evidence)))
-    if asset is None or scope is None or asset.status != "active" or (scope.asset_id is not None and scope.asset_id != asset.id):
+    if asset is None or scope is None or asset.status != "active" or scope.asset_id != asset.id:
         raise AssessmentAuthorizationDenied
     _ensure_target_authorized(scope, row.target_type, row.target_value)
     row.authorization_confirmed_at = utc_now()

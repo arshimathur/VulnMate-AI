@@ -1,27 +1,40 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Check, Clock3, Database, Info, Play, Plus, Radar, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
 import { ConfirmDialog } from '../components/ConfirmDialog'
-import { Assessment, AssessmentStatus, AssessmentType, Asset, Scope, cancelAssessment, confirmAssessmentAuthorization, createAssessment, listAssessments, listAssets, listScopes, startAssessment } from '../services/api'
+import { Assessment, AssessmentStatus, AssessmentType, Asset, Scope, cancelAssessment, confirmAssessmentAuthorization, createAssessment, listAssessments, listAssets, listEligibleScopesForAsset, listScopes, startAssessment } from '../services/api'
 
 const statusLabel: Record<AssessmentStatus, string> = { draft: 'Draft', pending_authorization: 'Pending authorization', queued: 'Queued', running: 'Running', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled' }
 const typeLabel: Record<AssessmentType, string> = { web_baseline: 'Web configuration baseline', tls_observation: 'TLS certificate observation', configuration_review: 'Configuration review' }
 
 export function ScansPage({ role = 'member' }: { role?: 'owner' | 'member' }) {
   const [assets, setAssets] = useState<Asset[]>([]); const [scopes, setScopes] = useState<Scope[]>([]); const [assessments, setAssessments] = useState<Assessment[]>([])
+  const [eligibleScopes, setEligibleScopes] = useState<Scope[]>([]); const [scopeLoading, setScopeLoading] = useState(false); const [scopeError, setScopeError] = useState('')
   const [assetId, setAssetId] = useState(''); const [scopeId, setScopeId] = useState(''); const [assessmentType, setAssessmentType] = useState<AssessmentType>('web_baseline')
   const [selected, setSelected] = useState<Assessment | null>(null); const [review, setReview] = useState<Assessment | null>(null)
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [reload, setReload] = useState(0)
-  const activeAsset = assets.find((item) => item.id === assetId); const activeScope = scopes.find((item) => item.id === scopeId)
-  const authorizedScope = activeScope?.effective_status === 'active' && (!activeScope.asset_id || activeScope.asset_id === assetId)
+  const activeAsset = assets.find((item) => item.id === assetId); const activeScope = eligibleScopes.find((item) => item.id === scopeId)
+  const authorizedScope = activeScope?.effective_status === 'active' && activeScope.asset_id === assetId
   useEffect(() => {
     let cancelled = false
     setLoading(true); setError(''); setSelected(null); setReview(null)
     void Promise.all([listAssets({ limit: 100, status: 'active' }), listScopes({ limit: 100 }), listAssessments({ limit: 100 })])
-      .then(([assetRows, scopeRows, assessmentRows]) => { if (!cancelled) { setAssets(assetRows.items); setScopes(scopeRows.items); setAssessments(assessmentRows.items); setAssetId((current) => assetRows.items.some((item) => item.id === current) ? current : ''); setScopeId((current) => scopeRows.items.some((item) => item.id === current) ? current : '') } })
+      .then(([assetRows, scopeRows, assessmentRows]) => { if (!cancelled) { setAssets(assetRows.items); setScopes(scopeRows.items); setAssessments(assessmentRows.items); setAssetId((current) => assetRows.items.some((item) => item.id === current) ? current : ''); setScopeId(''); setEligibleScopes([]) } })
       .catch((reason: unknown) => { if (!cancelled) setError(reason instanceof Error ? reason.message : 'Assessment workspace could not be loaded.') })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [reload])
+
+  useEffect(() => {
+    let cancelled = false
+    setScopeId(''); setEligibleScopes([]); setScopeError('')
+    if (!assetId) { setScopeLoading(false); return () => { cancelled = true } }
+    setScopeLoading(true)
+    void listEligibleScopesForAsset(assetId)
+      .then((items) => { if (!cancelled) setEligibleScopes(items) })
+      .catch((reason: unknown) => { if (!cancelled) setScopeError(reason instanceof Error ? reason.message : 'Eligible scopes could not be loaded.') })
+      .finally(() => { if (!cancelled) setScopeLoading(false) })
+    return () => { cancelled = true }
+  }, [assetId, reload])
 
   async function refreshAssessment(id: string) {
     const rows = await listAssessments({ limit: 100 })
@@ -64,12 +77,15 @@ export function ScansPage({ role = 'member' }: { role?: 'owner' | 'member' }) {
     <div className="education-notice warning-notice"><span><AlertTriangle size={17} /></span><div><b>Target scanning is not available</b><p>No DNS destination pinning, isolated worker or scanner is installed. Starting a queued assessment is blocked before any network request; VulnMate will not claim a target was scanned.</p></div></div>
     {error && <div className="notice error" role="alert"><span>{error}</span><button className="secondary-button" onClick={() => setError('')}>Dismiss</button></div>}
     {notice && <div className="notice success" role="status"><Check size={15}/>{notice}</div>}
-    <section className="panel assessment-create-panel"><div className="panel-heading"><div><h3>New assessment</h3><p>Only an active backend scope covering the asset’s exact canonical target is eligible.</p></div><span className="disabled-pill">No target traffic</span></div>
-      {loading ? <div className="loading-state">Loading workspace assets and scopes…</div> : <><div className="planning-select-grid"><label className="filter-field"><span>Registered asset</span><select value={assetId} onChange={(event) => setAssetId(event.target.value)}><option value="">Choose an active asset</option>{assets.map((asset) => <option value={asset.id} key={asset.id}>{asset.display_name || asset.display_value} · {asset.asset_type}</option>)}</select></label><label className="filter-field"><span>Authorization scope</span><select value={scopeId} onChange={(event) => setScopeId(event.target.value)}><option value="">Choose a scope</option>{scopes.map((scope) => <option value={scope.id} key={scope.id}>{scope.rules.find((rule) => rule.effect === 'include')?.canonical_value ?? 'Scope'} · {scope.effective_status}</option>)}</select></label><label className="filter-field"><span>Assessment profile</span><select value={assessmentType} onChange={(event) => setAssessmentType(event.target.value as AssessmentType)}>{Object.entries(typeLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>
+    <section className="panel assessment-create-panel"><div className="panel-heading"><div><h3>New assessment</h3><p>Only a current backend-validated scope linked to this asset is eligible.</p></div><span className="disabled-pill">No target traffic</span></div>
+      {loading ? <div className="loading-state">Loading workspace assets and scopes…</div> : <><div className="planning-select-grid"><label className="filter-field"><span>Registered asset</span><select value={assetId} onChange={(event) => { setAssetId(event.target.value); setScopeId(''); setEligibleScopes([]); setScopeError(''); setSelected(null); setReview(null) }}><option value="">Choose an active asset</option>{assets.map((asset) => <option value={asset.id} key={asset.id}>{asset.display_name || asset.display_value} · {asset.asset_type}</option>)}</select></label><label className="filter-field"><span>Authorization scope</span><select value={scopeId} onChange={(event) => setScopeId(event.target.value)} disabled={!assetId || scopeLoading || eligibleScopes.length === 0}><option value="">{scopeLoading ? 'Checking authorized scopes…' : 'Choose an eligible scope'}</option>{eligibleScopes.map((scope) => <option value={scope.id} key={scope.id}>{scope.rules.find((rule) => rule.effect === 'include')?.canonical_value ?? 'Scope'} · active</option>)}</select></label><label className="filter-field"><span>Assessment profile</span><select value={assessmentType} onChange={(event) => setAssessmentType(event.target.value as AssessmentType)}>{Object.entries(typeLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>
+        {scopeError && <div className="notice error" role="alert">{scopeError}</div>}
+        {!scopeLoading && !scopeError && assetId && eligibleScopes.length === 0 && <div className="empty-panel eligible-scope-empty"><ShieldCheck size={18}/><b>No eligible authorization scopes</b><span>This asset has no linked scope that is active, current, evidence-backed, and authorizes its exact canonical target. Draft, revoked, expired, excluded, and mismatched scopes are not selectable.</span></div>}
+        {!assetId && <p className="assessment-role-note">Choose an active asset to load its eligible authorization scopes.</p>}
         {activeAsset && <div className="planning-selection"><span className="overview-record-icon"><Database size={16}/></span><div><small>EXACT TARGET</small><b>{activeAsset.canonical_value}</b><span>Registered asset · {activeAsset.asset_type}</span></div></div>}
         {activeScope && <div className="planning-selection"><span className={`overview-record-icon ${authorizedScope ? 'green' : ''}`}><ShieldCheck size={16}/></span><div><small>BACKEND EFFECTIVE SCOPE STATUS</small><b>{activeScope.effective_status.toUpperCase()}</b><span>Scope expires {activeScope.expires_at ? new Date(activeScope.expires_at).toLocaleString() : 'not set'} · evidence expiries {activeScope.evidence.map((item) => item.expires_at ? new Date(item.expires_at).toLocaleDateString() : 'missing').join(', ') || 'none'}</span></div></div>}
         {activeScope && !authorizedScope && <p className="notice warning"><Info size={14}/>Asset registration or a non-active scope does not authorize an assessment.</p>}
-        <button className="primary-button" disabled={busy || !activeAsset || !authorizedScope} onClick={() => void createDraft()}><Plus size={15}/>{busy ? 'Creating…' : 'Create draft'}</button>
+        <button className="primary-button" disabled={busy || scopeLoading || !activeAsset || !authorizedScope} onClick={() => void createDraft()}><Plus size={15}/>{busy ? 'Creating…' : 'Create draft'}</button>
       </>}
     </section>
     {selected && <section className="panel assessment-detail-panel"><div className="panel-heading"><div><h3>Assessment details</h3><p>{selected.id}</p></div><span className={`status-pill status-${selected.status}`}>{statusLabel[selected.status]}</span></div>
