@@ -66,7 +66,7 @@ def test_identity_migration_from_empty_database(tmp_path):
         assert columns["workspace_id"]["nullable"] is True
         with engine.connect() as connection:
             assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
-            "0012_user_display_name"
+            "0013_workspace_invitations"
             )
         auth_columns = {column["name"]: column for column in inspect(engine).get_columns("auth_sessions")}
         assert auth_columns["token_hash"]["nullable"] is True
@@ -181,7 +181,7 @@ def test_learning_migration_preserves_populated_0007_workspace_records(tmp_path)
         assert connection.execute("SELECT id,status FROM asset_scopes").fetchall() == [(scope_id, "draft")]
         assert connection.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM learning_progress").fetchone()[0] == 0
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0012_user_display_name"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0013_workspace_invitations"
         assert connection.execute("SELECT COUNT(*) FROM assessments").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 0
 
@@ -391,7 +391,7 @@ def test_assets_migration_preserves_populated_0005_database(tmp_path):
         assert {table: rows for table, rows in after.items() if table != "users"} == {
             table: rows for table, rows in before.items() if table != "users"
         }
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0012_user_display_name"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0013_workspace_invitations"
         assert connection.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM asset_scopes").fetchone()[0] == 0
 
@@ -588,4 +588,4 @@ def test_learning_progress_schema_reconciliation_preserves_existing_state(tmp_pa
         ).fetchone()
         assert row == ('["lesson-one"]', "[]", '["bookmarked-topic"]', '{"quiz":80}', '{"lab":{"challengeComplete":true}}', '["source"]', '{"exercise":2}', "lesson-one", '{"lesson-one":"2026-12-04T00:00:00+00:00"}')
         assert connection.execute("SELECT COUNT(*) FROM learning_progress").fetchone()[0] == 1
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0012_user_display_name"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0013_workspace_invitations"

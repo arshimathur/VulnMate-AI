@@ -21,6 +21,7 @@ from app.models import (  # noqa: F401 - registers model metadata
     LearningProgressImport,
     User,
     Workspace,
+    WorkspaceInvitation,
     WorkspaceMembership,
     ScopeRule,
     Assessment,

@@ -1,6 +1,6 @@
 from app.models.chat import ChatMessage, ChatSession
 from app.models.assets import Asset, AssetScope, AuthorizationEvidence, ScopeRule
-from app.models.identity import AuditEvent, AuthSession, LoginAttempt, User, Workspace, WorkspaceMembership
+from app.models.identity import AuditEvent, AuthSession, LoginAttempt, User, Workspace, WorkspaceInvitation, WorkspaceMembership
 from app.models.learning import Achievement, LabAttempt, LearningActivity, LearningProgress, LearningProgressImport, QuizAttempt
 from app.models.assessment import Assessment, Finding, FindingEvent
 
@@ -24,6 +24,7 @@ __all__ = [
     "QuizAttempt",
     "User",
     "Workspace",
+    "WorkspaceInvitation",
     "WorkspaceMembership",
     "ScopeRule",
 ]

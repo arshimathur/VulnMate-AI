@@ -94,6 +94,35 @@ class WorkspaceMembership(Base):
     workspace: Mapped[Workspace] = relationship(back_populates="memberships")
 
 
+class WorkspaceInvitation(Base):
+    __tablename__ = "workspace_invitations"
+    __table_args__ = (
+        CheckConstraint("role IN ('owner', 'member')", name="ck_workspace_invitations_role"),
+        UniqueConstraint("token_hash", name="uq_workspace_invitations_token_hash"),
+        Index("ix_workspace_invitations_workspace_created", "workspace_id", "created_at"),
+        Index("ix_workspace_invitations_email_workspace", "invited_email", "workspace_id"),
+        Index("ix_workspace_invitations_expiry", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    invited_email: Mapped[str] = mapped_column(String(320), nullable=False)
+    invited_by_user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    role: Mapped[str] = mapped_column(String(20), nullable=False, default=WorkspaceRole.MEMBER.value)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    workspace: Mapped[Workspace] = relationship()
+    invited_by: Mapped[User] = relationship()
+
+
 class AuthSession(Base):
     __tablename__ = "auth_sessions"
     __table_args__ = (
